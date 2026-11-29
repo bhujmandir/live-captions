@@ -1,3 +1,12 @@
+Unreleased: choosing the device's inputs
+
+- **`CAPTION_INPUT_CHANNELS`** picks which inputs of a multi-input device a capture listens to,
+  numbered from 1 as printed on the box (`3,4` averages inputs 3 and 4 to mono). Before, a capture
+  only ever read the first channel. At Stanmore the desk's live mix arrives on a Scarlett 4i4's
+  inputs 3/4 and input 1 is empty, so the captions heard silence. Unset, nothing changes. The
+  operator page's level meter reads the same inputs. Proven with unit tests and on the Stanmore
+  Mac against the real Scarlett; not tried on Windows.
+
 # October 2026: what a full katha week changed
 
 This update comes from the Bolton 53rd Patotsav, a week of morning and evening katha

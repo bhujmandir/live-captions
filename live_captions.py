@@ -896,6 +896,98 @@ async def audio_from_file(path: str, max_seconds: float | None, chunk_ms: int = 
         await asyncio.sleep(max(0.0, nxt - time.time()))
 
 
+# ── Which inputs of the device to listen to ──────────────────────────────────
+#
+# A capture used to take the device's first channel and nothing else. On a
+# multi-input interface that is often the wrong one: at Stanmore the desk's
+# live mix arrives on a Scarlett 4i4's inputs 3/4 and input 1 is empty, so
+# every capture read silence while the meter in OBS was moving.
+#
+# CAPTION_INPUT_CHANNELS names the inputs, numbered from 1 as they are printed
+# on the box: "3,4" averages inputs 3 and 4 into the mono signal Sarvam is
+# sent. Unset means input 1, exactly as before.
+
+INPUT_CHANNELS_ENV = "CAPTION_INPUT_CHANNELS"
+
+
+def parse_input_channels(raw: str | None) -> list[int]:
+    """The 1-based input numbers in `raw` ("3,4", "3 4", "2"), in order and
+    without repeats; [1] for an empty value. Raises ValueError for anything
+    that is not a list of whole numbers from 1 up."""
+    text = (raw or "").replace(",", " ").split()
+    if not text:
+        return [1]
+    chans: list[int] = []
+    for part in text:
+        if not part.isdigit() or int(part) < 1:
+            raise ValueError(f"{INPUT_CHANNELS_ENV}={raw!r}: inputs are whole "
+                             "numbers from 1, e.g. 3,4")
+        if int(part) not in chans:
+            chans.append(int(part))
+    return chans
+
+
+def requested_input_channels() -> list[int]:
+    """`CAPTION_INPUT_CHANNELS` as `parse_input_channels` reads it. A value it
+    cannot read is logged as an error and capture falls back to input 1: a
+    typo in .env must not be the reason nothing starts."""
+    raw = os.environ.get(INPUT_CHANNELS_ENV, "")
+    try:
+        return parse_input_channels(raw)
+    except ValueError as e:
+        log.error(f"{e} — listening to input 1 instead")
+        return [1]
+
+
+def input_channel_plan(requested: list[int], available: int | None) -> tuple[int, list[int]]:
+    """How to open the stream for `requested` inputs on a device with
+    `available` input channels (None when the driver would not say).
+
+    Returns (channels to open, 0-based columns to average). The stream has to
+    be opened wide enough to reach the highest input asked for. Inputs the
+    device does not have are dropped with an error in the log; if none are
+    left, input 1 is used, because opening wider than the device fails and a
+    capture that never opens is worse than one on the wrong input.
+    """
+    if available is not None and available > 0:
+        usable = [c for c in requested if c <= available]
+        if usable != requested:
+            missing = [c for c in requested if c > available]
+            log.error(f"{INPUT_CHANNELS_ENV}: this device has {available} input(s); "
+                      f"no input {', '.join(map(str, missing))}"
+                      + ("" if usable else " — listening to input 1 instead"))
+        requested = usable or [1]
+    return max(requested), [c - 1 for c in requested]
+
+
+def _device_input_count(sd, dev) -> int | None:
+    """The device's input channel count, or None if the driver won't say."""
+    try:
+        info = sd.query_devices(dev) if dev is not None else sd.query_devices(kind="input")
+        return int(info["max_input_channels"])
+    except Exception:
+        return None
+
+
+def capture_channels(sd, dev) -> tuple[int, list[int]]:
+    """`input_channel_plan` for this device and the configured inputs. The
+    default (input 1) asks the driver nothing, so it opens exactly as before."""
+    requested = requested_input_channels()
+    if requested == [1]:
+        return 1, [0]
+    channels, cols = input_channel_plan(requested, _device_input_count(sd, dev))
+    log.info(f"audio: listening to input(s) {', '.join(str(c + 1) for c in cols)}"
+             + (" (averaged to mono)" if len(cols) > 1 else ""))
+    return channels, cols
+
+
+def mono_of(indata, cols: list[int]):
+    """The mono signal of the chosen columns of a (frames, channels) block."""
+    if len(cols) == 1:
+        return indata[:, cols[0]]
+    return indata[:, cols].mean(axis=1)
+
+
 async def audio_from_device(device_id: str | None, chunk_ms: int = 500,
                             state: dict | None = None):
     """Capture from an input device.
@@ -910,6 +1002,7 @@ async def audio_from_device(device_id: str | None, chunk_ms: int = 500,
 
     dev = int(device_id) if device_id and device_id.isdigit() else device_id
     sr, n = 16000, int(16000 * chunk_ms / 1000)
+    channels, cols = capture_channels(sd, dev)
     # maxsize 8 × 500 ms = 4 s buffer. Big enough to ride out brief network
     # hiccups, small enough that recovery doesn't introduce permanent caption
     # lag. On overflow we drop the OLDEST chunk — stale audio is useless for
@@ -946,7 +1039,7 @@ async def audio_from_device(device_id: str | None, chunk_ms: int = 500,
                 drops["last_warn"] = now
 
     def cb(indata, frames, t, status):
-        samples = indata[:, 0]
+        samples = mono_of(indata, cols)
         peak = float(abs(samples).max())
         rms  = float(np.sqrt((samples * samples).mean()))
         if peak > stats["peak"]:
@@ -990,7 +1083,7 @@ async def audio_from_device(device_id: str | None, chunk_ms: int = 500,
     log.info(f"audio: opening device={dev!r} sr={sr} chunk={chunk_ms}ms")
     level_task = asyncio.create_task(_level_logger())
     try:
-        with _input_stream(sd, device=dev, samplerate=sr, channels=1,
+        with _input_stream(sd, device=dev, samplerate=sr, channels=channels,
                            blocksize=n, dtype="float32", callback=cb):
             log.info("audio: stream open — capturing")
             while True:
@@ -1018,11 +1111,12 @@ async def audio_monitor_loop(device_id, broadcaster: "Broadcaster", stop_event: 
     dev = int(device_id) if device_id and str(device_id).isdigit() else device_id
     sr = 16000
     blocksize = int(sr * 0.05)   # 50 ms callback cadence
+    channels, cols = capture_channels(sd, dev)
 
     state = {"peak": 0.0}
     def cb(indata, frames, t, status):
         try:
-            samples = indata[:, 0]
+            samples = mono_of(indata, cols)
             p = float(np.abs(samples).max())
             if p > state["peak"]:
                 state["peak"] = p
@@ -1031,7 +1125,7 @@ async def audio_monitor_loop(device_id, broadcaster: "Broadcaster", stop_event: 
 
     try:
         log.info(f"monitor: opening device={dev!r} sr={sr}")
-        with _input_stream(sd, device=dev, samplerate=sr, channels=1,
+        with _input_stream(sd, device=dev, samplerate=sr, channels=channels,
                            blocksize=blocksize, dtype="float32", callback=cb):
             log.info("monitor: streaming level events")
             while not stop_event.is_set():
