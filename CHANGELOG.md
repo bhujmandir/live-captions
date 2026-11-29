@@ -1,3 +1,55 @@
+# Unreleased: Gemini-only mode (experimental, untested live)
+
+The tool can now run with only a `GEMINI_API_KEY`. `CAPTION_SPEECH=gemini` puts Gemini Live
+where Sarvam Saaras was, through an adapter (`GeminiLiveClient`) that presents Sarvam's
+streaming surface, so the supervisor, the assembler and the ladder are unchanged. **Sarvam stays
+the default.** Nothing here has been run on live audio or scored on a replay; read "What has
+not been proven" in `docs/how-it-works.md`, "Speech service: Sarvam or Gemini Live", before using
+it in a hall.
+
+| | Before | Now |
+|---|---|---|
+| Keys needed | `SARVAM_API_KEY` always | `SARVAM_API_KEY` **or**, with `CAPTION_SPEECH=gemini`, only `GEMINI_API_KEY` |
+| Translation with no Sarvam key | **switched off entirely, Gemini included**, so captions would have been untranslated Gujarati | off only when no translator is reachable |
+| A line Gemini cannot answer, no Sarvam key | a doomed Mayura request per line (latency, a 401 warning), then the source text | the source text directly; "no Mayura rung" logged once |
+| The `Translator:` line | assumed Sarvam was listening and Mayura was underneath | names the speech service and the real ladder, e.g. "… source text underneath (no SARVAM_API_KEY, so no Mayura)" |
+
+### What changed
+
+- **`CAPTION_SPEECH`** (`sarvam` | `gemini`, default `sarvam`), **`GEMINI_LIVE_MODE`**
+  (`transcribe` | `translate`, default `transcribe`) and **`GEMINI_LIVE_MODEL`** (default
+  `gemini-3.5-live-translate-preview`). The first two are validated at read like
+  `CAPTION_TRANSLATOR`: a typo logs an ERROR and falls back to the default, never a hard exit.
+- **`transcribe` mode** is two-hop: Gemini Live writes the Gujarati and the briefed text
+  translator makes the English — the path scored 24/24 on terminology. **`translate` mode** is
+  one hop, like Saaras one-call; the text translator is not used.
+- **`sarvam_loop`** builds `GeminiLiveClient` from `GEMINI_API_KEY` in Gemini mode, refuses with
+  an ERROR naming `GEMINI_API_KEY` if it is missing, and does not ask for `SARVAM_API_KEY`. It
+  passes `target_language_code` to the adapter only, and skips the Sarvam ping-timeout patch.
+- **`translate_line`** makes no Mayura request without a Sarvam key. The door still never returns
+  nothing.
+- **`effective_translator`** can answer `source text`, so the fan-out label never names Mayura
+  when there is none.
+- **Logs name the service in use**: the per-attempt lines (`Connecting to Gemini Live…`), the
+  protocol lines (`gemini-live: VAD start`), the session summary, and a `Speech service:` line in
+  the startup banner. With Sarvam listening and a Sarvam key, the `Translator:` line `SETUP.md`
+  checks for is unchanged.
+- **`tools/replay_audio.py`** asks for the key the configured speech service needs and prints
+  `speech: sarvam | gemini-live (<mode>, <model>)`; its `translator:` line now says when the
+  translator that will answer differs from the one configured.
+
+### Not proven
+
+- No live audio, no replay score, in either mode. Latency, where finals are cut, terminology and
+  `translate`-mode glossary uptake are all unmeasured.
+- Rotating Gemini Live connections without blanking the hall is the adapter's job and has not
+  been watched happening.
+- Cost — about US$0.037 a minute of audio for the default live model, ≈ US$62 for 28 hours — is
+  an estimate, not a bill. The free tier is unsuitable, and free-tier data may be used by Google to
+  improve its products.
+
+---
+
 # October 2026: what a full katha week changed
 
 This update comes from the Bolton 53rd Patotsav, a week of morning and evening katha

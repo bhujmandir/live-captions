@@ -251,6 +251,10 @@ class FakeHTTP:
         self.calls = []
 
 
+# These pass `sarvam_key` because Mayura is a rung only when there is a key
+# for it. With none, the ladder is Gemini then the source text and no Mayura
+# request is made — that case is covered in test_speech_service.py.
+
 @pytest.fixture
 def ladder(monkeypatch):
     """Drive both rungs by hand and record which was used."""
@@ -289,7 +293,8 @@ async def test_a_silent_translator_falls_through_to_mayura(ladder, monkeypatch, 
     g.result = failure
     monkeypatch.setattr(lc, "TRANSLATOR", "gemini")
     out = await lc.translate_line(FakeHTTP(), "ક", source_lang="gu-IN",
-                                  target_lang="en-IN", gemini_key="k")
+                                  target_lang="en-IN", gemini_key="k",
+                                  sarvam_key="k")
     assert out == "from mayura"
     assert [c[0] for c in calls] == ["gemini", "mayura"]
 
@@ -299,7 +304,8 @@ async def test_no_key_means_the_preferred_translator_is_not_even_tried(
     calls, _, _ = ladder
     monkeypatch.setattr(lc, "TRANSLATOR", "gemini")
     out = await lc.translate_line(FakeHTTP(), "ક", source_lang="gu-IN",
-                                  target_lang="en-IN", gemini_key="")
+                                  target_lang="en-IN", gemini_key="",
+                                  sarvam_key="k")
     assert out == "from mayura"
     assert [c[0] for c in calls] == ["mayura"]
 
@@ -308,7 +314,8 @@ async def test_sarvam_never_reaches_for_the_other_translator(ladder, monkeypatch
     calls, _, _ = ladder
     monkeypatch.setattr(lc, "TRANSLATOR", "sarvam")
     out = await lc.translate_line(FakeHTTP(), "ક", source_lang="gu-IN",
-                                  target_lang="en-IN", gemini_key="k")
+                                  target_lang="en-IN", gemini_key="k",
+                                  sarvam_key="k")
     assert out == "from mayura"
     assert [c[0] for c in calls] == ["mayura"]
 
@@ -322,7 +329,8 @@ async def test_the_bottom_rung_still_returns_words(ladder, monkeypatch):
     m.result = "ક"          # Mayura failed and handed back the source
     monkeypatch.setattr(lc, "TRANSLATOR", "gemini")
     out = await lc.translate_line(FakeHTTP(), "ક", source_lang="gu-IN",
-                                  target_lang="en-IN", gemini_key="k")
+                                  target_lang="en-IN", gemini_key="k",
+                                  sarvam_key="k")
     assert out == "ક"
 
 
@@ -351,7 +359,8 @@ async def test_a_caption_is_never_empty_even_if_every_rung_returns_nothing(
     m.result = nothing
     monkeypatch.setattr(lc, "TRANSLATOR", "gemini")
     out = await lc.translate_line(FakeHTTP(), "ક", source_lang="gu-IN",
-                                  target_lang="en-IN", gemini_key="k")
+                                  target_lang="en-IN", gemini_key="k",
+                                  sarvam_key="k")
     assert out == "ક", "the source text must reach the screen when nothing else can"
     assert [c[0] for c in calls] == ["gemini", "mayura"], "both rungs were tried first"
 
@@ -370,7 +379,8 @@ async def test_a_caption_is_never_empty_when_the_bottom_rung_raises(ladder, monk
     monkeypatch.setattr(lc, "TRANSLATOR", "gemini")
     with pytest.raises(RuntimeError):
         await lc.translate_line(FakeHTTP(), "ક", source_lang="gu-IN",
-                                target_lang="en-IN", gemini_key="k")
+                                target_lang="en-IN", gemini_key="k",
+                                sarvam_key="k")
     # Documents today's behaviour deliberately: the raise is NOT swallowed
     # here, it is handled at the fan-out, which substitutes the source text
     # per target. Swallowing it here would hide a broken rung forever.
@@ -472,15 +482,15 @@ async def test_the_real_bottom_rung_passes_the_translation_through_when_it_works
 def test_the_reachable_translator_is_gemini_only_when_a_key_exists(monkeypatch):
     monkeypatch.setattr(lc, "TRANSLATOR", "gemini")
     monkeypatch.setattr(lc, "GEMINI_API_KEY", "")
-    assert lc.effective_translator("") == "sarvam", \
+    assert lc.effective_translator("", "sarvam-key") == "sarvam", \
         "configured for gemini, but with no key it is Mayura that answers"
-    assert lc.effective_translator("a-key") == "gemini"
+    assert lc.effective_translator("a-key", "sarvam-key") == "gemini"
 
 
 def test_the_reachable_translator_is_sarvam_when_sarvam_is_chosen(monkeypatch):
     monkeypatch.setattr(lc, "TRANSLATOR", "sarvam")
     monkeypatch.setattr(lc, "GEMINI_API_KEY", "a-key")
-    assert lc.effective_translator("a-key") == "sarvam", \
+    assert lc.effective_translator("a-key", "sarvam-key") == "sarvam", \
         "a key lying around does not put Gemini in the path"
 
 

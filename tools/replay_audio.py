@@ -103,16 +103,30 @@ async def main(argv: "list[str] | None" = None):
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8", errors="replace")
 
-    if not os.environ.get("SARVAM_API_KEY"):
+    # The key the configured speech service needs, and only that one: in
+    # Gemini-only mode (CAPTION_SPEECH=gemini) there is no Sarvam key to ask for.
+    if lc.SPEECH_SERVICE == "gemini":
+        if not lc.GEMINI_API_KEY:
+            sys.exit("CAPTION_SPEECH=gemini but GEMINI_API_KEY is not set")
+    elif not os.environ.get("SARVAM_API_KEY"):
         sys.exit("SARVAM_API_KEY is not set")
 
     state = {"source": args.source, "target": args.target}
     pipe = lc.derive_pipeline(args.source, args.target)
+    print("speech: " + ("sarvam" if lc.SPEECH_SERVICE == "sarvam" else
+                        f"gemini-live ({lc.GEMINI_LIVE_MODE}, {lc.GEMINI_LIVE_MODEL})"))
     print(f"pipeline: {pipe['sarvam_mode']} · source recorded as "
           f"{pipe['saaras_output_lang']} · separate translate step: "
           f"{pipe['needs_translation']}")
-    print(f"translator: {lc.TRANSLATOR}"
-          + (f" ({lc.GEMINI_MODEL})" if lc.TRANSLATOR != "sarvam" else ""))
+    # What is reachable, not what was asked for (see effective_translator).
+    if pipe["needs_translation"]:
+        reach = lc.effective_translator(lc.GEMINI_API_KEY,
+                                        os.environ.get("SARVAM_API_KEY", ""))
+        print(f"translator: {lc.TRANSLATOR}"
+              + (f" ({lc.GEMINI_MODEL})" if lc.TRANSLATOR != "sarvam" else "")
+              + ("" if reach == lc.TRANSLATOR else f" — but {reach} is what will answer"))
+    else:
+        print("translator: not used (no separate translate step on this pipeline)")
     print(f"assembly: quiet {lc.SENTENCE_QUIET_SEC}s · wait "
           f"{lc.SENTENCE_MAX_WAIT_SEC}s · floor {lc.SENTENCE_MIN_WORDS} words\n")
 

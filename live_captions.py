@@ -556,6 +556,18 @@ def derive_pipeline(source: str, target: str) -> dict:
     if source == target:
         return {"sarvam_mode": "transcribe", "sarvam_lang": source,
                 "saaras_output_lang": source, "needs_translation": False}
+    # Gemini Live as the speech service. Its mode, not the translator setting,
+    # decides the shape: "translate" hands back finals already in the target
+    # language (one hop, nothing left to translate — so the source text never
+    # exists, whatever SARVAM_RECORD_SOURCE says); "transcribe" hands back the
+    # source and the ladder translates it. The keys keep their Sarvam names
+    # because every caller reads them; they describe the speech link's output.
+    if SPEECH_SERVICE == "gemini":
+        if GEMINI_LIVE_MODE == "translate":
+            return {"sarvam_mode": "translate", "sarvam_lang": source,
+                    "saaras_output_lang": target, "needs_translation": False}
+        return {"sarvam_mode": "transcribe", "sarvam_lang": source,
+                "saaras_output_lang": source, "needs_translation": True}
     # The one-call shortcut asks Saaras to translate as it transcribes, so
     # the source text never exists. That is fine for Sarvam's own translator
     # and useless for any other: an external translator has nothing to work
@@ -2645,10 +2657,23 @@ async def sarvam_loop(audio_gen, broadcaster: Broadcaster, use_pp: bool, stop_ev
     virtual clock cannot reach.
     """
     retry_wait = retry_wait or _wait_before_retry
+    # The Sarvam key is still read in Gemini-only mode: if it is there, Mayura
+    # is a rung of the ladder; if not, the ladder is Gemini then source text.
     api_key = os.environ.get("SARVAM_API_KEY", "")
-    if client is None and not api_key:
-        log.error("SARVAM_API_KEY not set")
-        return
+    speech_gemini = SPEECH_SERVICE == "gemini"
+    # Short name for the per-attempt lines; the full one (model, mode) is in
+    # the Speech/Translator line each session logs once.
+    speech = "Gemini Live" if speech_gemini else "Sarvam"
+    if client is None:
+        if speech_gemini and not GEMINI_API_KEY:
+            log.error("CAPTION_SPEECH=gemini but GEMINI_API_KEY not set — "
+                      "nothing can listen, so nothing was started. Add "
+                      "GEMINI_API_KEY to .env (SARVAM_API_KEY is not needed "
+                      "in this mode), or set CAPTION_SPEECH=sarvam.")
+            return
+        if not speech_gemini and not api_key:
+            log.error("SARVAM_API_KEY not set")
+            return
 
     # Everything /api/overlay-status reports about the input side is reset
     # here rather than at the end of the previous run. A carried-over
@@ -2712,7 +2737,13 @@ async def sarvam_loop(audio_gen, broadcaster: Broadcaster, use_pp: bool, stop_ev
              f"hangover {gate_hangover_sec:.2f}s, "
              + (f"keep-alive every {keepalive_sec:.0f}s" if keepalive_sec else "keep-alive off"))
 
-    if client is None:
+    if client is None and speech_gemini:
+        # Looked up at call time. Reconnecting/rotating the Gemini Live
+        # connection without blanking the hall is the adapter's job; the
+        # Sarvam ping-timeout patch below is Sarvam's SDK and does not apply.
+        client = GeminiLiveClient(GEMINI_API_KEY, model=GEMINI_LIVE_MODEL,
+                                  mode=GEMINI_LIVE_MODE)
+    elif client is None:
         from sarvamai import AsyncSarvamAI
         _widen_sarvam_ws_ping_timeout()
         client = AsyncSarvamAI(api_subscription_key=api_key)
@@ -2848,7 +2879,7 @@ async def sarvam_loop(audio_gen, broadcaster: Broadcaster, use_pp: bool, stop_ev
             if last_attempt_at is not None:
                 due_in = last_attempt_at + max(RECONNECT_MIN_INTERVAL_SEC, backoff_sec) - time.time()
                 if due_in > 0:
-                    log.info(f"Next Sarvam connection attempt in {due_in:.1f}s")
+                    log.info(f"Next {speech} connection attempt in {due_in:.1f}s")
                     if await retry_wait(due_in, stop_event):
                         break
                 if stop_event.is_set():
@@ -2866,8 +2897,13 @@ async def sarvam_loop(audio_gen, broadcaster: Broadcaster, use_pp: bool, stop_ev
             connect_kwargs = dict(base_kwargs)
             connect_kwargs["mode"]          = pipe["sarvam_mode"]
             connect_kwargs["language_code"] = pipe["sarvam_lang"]
-            log.info(f"Sarvam connect kwargs (source={source!r} target={target!r}): {connect_kwargs}")
-            log.info(("Re-c" if attempt > 1 else "C") + f"onnecting to Sarvam… (attempt {attempt})")
+            if speech_gemini:
+                # Only for the adapter: Sarvam's SDK may reject a kwarg it
+                # does not know, and its own mode/language pair already
+                # implies the output language.
+                connect_kwargs["target_language_code"] = target
+            log.info(f"{speech} connect kwargs (source={source!r} target={target!r}): {connect_kwargs}")
+            log.info(("Re-c" if attempt > 1 else "C") + f"onnecting to {speech}… (attempt {attempt})")
             reason = "closed"
             try:
                 await _sarvam_session(
@@ -2895,16 +2931,16 @@ async def sarvam_loop(audio_gen, broadcaster: Broadcaster, use_pp: bool, stop_ev
                 # lasted — ~3600 attempts an hour into a rate limiter, which is
                 # the exact failure the floor exists to prevent. What earns a
                 # reset is a session that actually WORKED, handled below.
-                log.info("Sarvam WS closed cleanly — reconnecting")
+                log.info(f"{speech} WS closed cleanly — reconnecting")
                 backoff_sec = _next_backoff(backoff_sec)
             except asyncio.CancelledError:
                 raise
             except _wse.ConnectionClosed as e:
-                log.warning(f"Sarvam WS dropped: {type(e).__name__}: {e}")
+                log.warning(f"{speech} WS dropped: {type(e).__name__}: {e}")
                 reason = "dropped"
                 backoff_sec = _next_backoff(backoff_sec)
             except Exception as e:
-                log.error(f"Sarvam session error: {e!r}", exc_info=True)
+                log.error(f"{speech} session error: {e!r}", exc_info=True)
                 reason = "error"
                 backoff_sec = _next_backoff(backoff_sec)
 
@@ -2985,7 +3021,7 @@ async def sarvam_loop(audio_gen, broadcaster: Broadcaster, use_pp: bool, stop_ev
                 })
             except Exception:
                 pass
-        log.info("Sarvam loop ended")
+        log.info(f"{speech} loop ended")
 
 
 # ── A second translator ──────────────────────────────────────────────────
@@ -3057,6 +3093,56 @@ GEMINI_TIMEOUT_SEC = _env_float("GEMINI_TIMEOUT_SEC", 5.0)
 # How many previously translated lines to offer as context. Enough to keep
 # pronouns and topic consistent; small enough not to cost latency.
 GEMINI_CONTEXT_LINES = int(_env_float("GEMINI_CONTEXT_LINES", 3))
+
+
+def _env_choice(name: str, allowed: tuple[str, ...], default: str) -> str:
+    """Read one closed-set setting, validated where it is read.
+
+    Same rule as CAPTION_TRANSLATOR above, for the same reasons: every reader
+    sees one value, an unrecognised one is logged at ERROR naming what it fell
+    back to, and nothing exits -- a server that refuses to start is invisible
+    behind the mandir's .bat. A function so the typo path can be tested
+    without re-importing the module.
+    """
+    requested = os.environ.get(name, default).strip().lower() or default
+    if requested in allowed:
+        return requested
+    log.error(
+        f"{name}={requested!r} is not one of {list(allowed)} -- almost "
+        f"certainly a typo in .env. Falling back to {default!r}. Fix .env and "
+        f"restart to be sure you are getting what you asked for."
+    )
+    return default
+
+
+# ── Which service does the listening ─────────────────────────────────────
+#
+# Sarvam Saaras is the speech service this tool was built and measured on,
+# and it stays the default. "gemini" is the experimental Gemini-only mode:
+# Gemini Live does the listening through `GeminiLiveClient`, an adapter that
+# presents the same `speech_to_text_streaming.connect()` surface as
+# `AsyncSarvamAI`, so the supervisor, the assembler and the ladder do not
+# change. It lets the tool run with a GEMINI_API_KEY and no SARVAM_API_KEY.
+# UNTESTED on live audio and not yet replay-scored -- see docs/how-it-works.md,
+# "Speech service: Sarvam or Gemini Live".
+SPEECH_SERVICES = ("sarvam", "gemini")
+SPEECH_SERVICE = _env_choice("CAPTION_SPEECH", SPEECH_SERVICES, "sarvam")
+
+# What Gemini Live hands back. "transcribe": Gujarati finals, translated by the
+# briefed text translator on the ladder -- the path measured at 24/24 on
+# terminology, so it is the default. "translate": English finals straight off
+# the speech link, one hop, no separate translate step (like Saaras one-call).
+GEMINI_LIVE_MODES = ("transcribe", "translate")
+GEMINI_LIVE_MODE = _env_choice("GEMINI_LIVE_MODE", GEMINI_LIVE_MODES, "transcribe")
+GEMINI_LIVE_MODEL = (os.environ.get("GEMINI_LIVE_MODEL", "").strip()
+                     or "gemini-3.5-live-translate-preview")
+
+
+def speech_service_label() -> str:
+    """The speech service really in use, as a log line should name it."""
+    if SPEECH_SERVICE == "gemini":
+        return f"Gemini Live {GEMINI_LIVE_MODEL} ({GEMINI_LIVE_MODE})"
+    return "Sarvam"
 
 # The domain brief and the glossary are the two things Mayura cannot take.
 # Both live in a file the mandir can edit without touching code, because the
@@ -3354,8 +3440,8 @@ async def _mayura_translate(session: aiohttp.ClientSession, api_key: str,
         return text
 
 
-def effective_translator(gemini_key: str = "") -> str:
-    """Which rung `translate_line` will actually try first, given the key it has.
+def effective_translator(gemini_key: str = "", sarvam_key: str | None = None) -> str:
+    """Which rung `translate_line` will actually try first, given the keys it has.
 
     Exists so that no log line has to re-derive it. The configured value and the
     reachable one are not the same thing: CAPTION_TRANSLATOR=gemini with an empty
@@ -3363,10 +3449,32 @@ def effective_translator(gemini_key: str = "") -> str:
     attempted the per-line "falling back to Mayura" never prints either. A label
     reading "gemini" over Mayura's captions, with zero fallbacks logged, is the
     exact shape of the bug this whole change set exists to remove.
+
+    Returns "gemini", "sarvam" (Mayura), or "source text" when neither is
+    reachable — Gemini-only mode with no usable Gemini key, or Sarvam chosen
+    with no SARVAM_API_KEY. Naming Mayura there would be the same lie again.
+    `sarvam_key=None` means "read SARVAM_API_KEY from the environment".
     """
     if TRANSLATOR == "gemini" and (gemini_key or GEMINI_API_KEY):
         return "gemini"
-    return "sarvam"
+    if sarvam_key is None:
+        sarvam_key = os.environ.get("SARVAM_API_KEY", "")
+    return "sarvam" if sarvam_key else "source text"
+
+
+# Said once per process, not once per line: with no SARVAM_API_KEY there is no
+# Mayura rung, and that is a configuration fact, not a per-caption event. The
+# old behaviour made a doomed HTTP call per line (latency, then a 401 warning
+# each time) before landing on the source text anyway.
+_NO_MAYURA_RUNG_NOTED = False
+
+
+def _note_no_mayura_rung() -> None:
+    global _NO_MAYURA_RUNG_NOTED
+    if not _NO_MAYURA_RUNG_NOTED:
+        _NO_MAYURA_RUNG_NOTED = True
+        log.info("No SARVAM_API_KEY, so there is no Mayura rung: a line the "
+                 "translator above it cannot answer is shown as the source text")
 
 
 async def translate_line(session: aiohttp.ClientSession, text: str, *,
@@ -3383,6 +3491,9 @@ async def translate_line(session: aiohttp.ClientSession, text: str, *,
     resort is to hand back the source text. Three rungs, and the bottom one
     still puts words on the screen — a blank caption bar in a full hall is
     the one outcome with no recovery.
+
+    With no `sarvam_key` there is no Mayura rung: the ladder is Gemini (if
+    configured) then the source text, and no Mayura request is made.
     """
     if TRANSLATOR == "gemini" and gemini_key:
         out = await _gemini_translate(
@@ -3394,7 +3505,14 @@ async def translate_line(session: aiohttp.ClientSession, text: str, *,
         # A model that answers with a space has not answered.
         if (out or "").strip():
             return out.strip()
-        log.info("Gemini gave no answer — falling back to Mayura for this line")
+        log.info("Gemini gave no answer — falling back to "
+                 + ("Mayura" if sarvam_key else "the source text (no Mayura rung)")
+                 + " for this line")
+    if not sarvam_key:
+        # Gemini-only mode (or a missing key): skip the call that cannot
+        # succeed and go straight to the bottom rung.
+        _note_no_mayura_rung()
+        return text
     out = await _mayura_translate(
         session, sarvam_key, text,
         source_lang=source_lang, target_lang=target_lang, model=mayura_model,
@@ -3409,6 +3527,64 @@ async def translate_line(session: aiohttp.ClientSession, text: str, *,
     # truthy in Python and blank on a screen. Truthiness is the wrong test
     # for "did the hall get words".
     return (out or "").strip() or text
+
+
+def describe_translation_path(pipe: dict, *, sarvam_key: str, brief: str = "",
+                              glossary: dict | None = None) -> tuple[int, str]:
+    """The once-per-session line saying what is REALLY in the path.
+
+    Returns (log level, message). Speech service, then translator — the
+    configured value and the reachable one have come apart before (the switch
+    was set and the pipeline never called the translator at all) and the
+    captions looked plausible throughout, so nothing on screen gave it away.
+
+    With Sarvam listening and a Sarvam key, the strings are the ones SETUP.md
+    tells the mandir PC to look for ("Translator: Gemini <model>, Mayura
+    underneath, N glossary terms") and must stay so. Gemini-only mode
+    prefixes "Speech: Gemini Live <model> (<mode>) · ".
+    """
+    needs_mt = pipe["needs_translation"]
+    gloss = ((f", {len(glossary)} glossary terms" if glossary else ", NO glossary")
+             + (", passage reference loaded" if "published English" in (brief or "") else ""))
+    prefix = (f"Speech: {speech_service_label()} · " if SPEECH_SERVICE == "gemini" else "")
+
+    if SPEECH_SERVICE == "gemini" and pipe["sarvam_mode"] == "translate":
+        terms = (f"{len(glossary)} glossary terms in {GLOSSARY_PATH}" if glossary
+                 else f"NO glossary at {GLOSSARY_PATH} — unbriefed")
+        return logging.INFO, (
+            prefix + "Translator: Gemini Live translates in one hop, glossary in "
+            f"its system instruction ({terms}); text translator not used"
+            + ("; SARVAM_RECORD_SOURCE is on but one hop never produces the "
+               "source text, so none is recorded" if RECORD_SOURCE_TEXT else ""))
+
+    if TRANSLATOR == "sarvam":
+        if not needs_mt:
+            return logging.INFO, prefix + "Translator: Sarvam (Saaras one-call)"
+        if sarvam_key:
+            return logging.INFO, prefix + "Translator: Sarvam (Mayura, two-hop)"
+        return logging.ERROR, (
+            prefix + "Translator: sarvam was requested but there is no "
+            "SARVAM_API_KEY — nothing can translate, so every line will be the "
+            "SOURCE TEXT, untranslated. Set CAPTION_TRANSLATOR=gemini "
+            "(with GEMINI_API_KEY) or add SARVAM_API_KEY, then restart.")
+    if not GEMINI_API_KEY:
+        if sarvam_key:
+            return logging.WARNING, (
+                prefix + f"Translator: {TRANSLATOR} was requested but there is no "
+                "GEMINI_API_KEY — every line will come from Mayura")
+        return logging.ERROR, (
+            prefix + f"Translator: {TRANSLATOR} was requested but there is no "
+            "GEMINI_API_KEY and no SARVAM_API_KEY — every line will be the "
+            "SOURCE TEXT, untranslated")
+    if not needs_mt:
+        return logging.ERROR, (
+            prefix + f"Translator: {TRANSLATOR} was requested but this direction "
+            "needs no separate translate step, so it will NOT be used")
+    if sarvam_key:
+        return logging.INFO, (prefix + f"Translator: Gemini {GEMINI_MODEL}, "
+                              "Mayura underneath" + gloss)
+    return logging.INFO, (prefix + f"Translator: Gemini {GEMINI_MODEL}" + gloss
+                          + ", source text underneath (no SARVAM_API_KEY, so no Mayura)")
 
 
 # The coverage check judges the last three minutes, and only once at least
@@ -3468,18 +3644,31 @@ async def _sarvam_session(client, connect_kwargs: dict, audio_gen,
     pipe        = pipeline or derive_pipeline(source, target)
     saaras_out  = pipe["saaras_output_lang"]
     needs_mt    = pipe["needs_translation"]
-    if mt_session is None or not api_key:
-        # Without a Mayura session we can only do display targets that match
-        # the Saaras output language. Log loudly so the operator sees no-MT
-        # mode in the debug panel.
-        log.error("_sarvam_session: mt_session or api_key missing — Mayura disabled")
+    speech_tag  = "gemini-live" if SPEECH_SERVICE == "gemini" else "sarvam"
+    # Translation is off only when there is genuinely nothing to translate
+    # with. It used to be off whenever the SARVAM key was missing, which in
+    # Gemini-only mode would have switched off Gemini too and put untranslated
+    # Gujarati on the hall's screen with every other log line looking healthy.
+    gemini_usable = TRANSLATOR == "gemini" and bool(GEMINI_API_KEY)
+    if mt_session is None or not (api_key or gemini_usable):
+        # Without a translator we can only do display targets that match the
+        # speech link's output language; every other target gets the source
+        # text (the bottom rung). Log loudly so the operator sees it.
+        log.error("_sarvam_session: no translator reachable ("
+                  + ("no HTTP session" if mt_session is None else
+                     "no SARVAM_API_KEY for Mayura, and Gemini is "
+                     + ("not the chosen translator" if TRANSLATOR != "gemini"
+                        else "missing GEMINI_API_KEY"))
+                  + ") — translation disabled, any line needing it shows the source text")
         mt_disabled = True
     else:
         mt_disabled = False
 
     async with client.speech_to_text_streaming.connect(**connect_kwargs) as ws:
-        log.info(f"Sarvam connected (source={source} → target={target}, "
-                 f"saaras_out={saaras_out}, mayura={'on' if needs_mt and not mt_disabled else 'off'}). Listening…")
+        log.info(f"{'Gemini Live' if speech_tag == 'gemini-live' else 'Sarvam'} connected "
+                 f"(source={source} → target={target}, "
+                 f"saaras_out={saaras_out}, "
+                 f"translate={effective_translator(GEMINI_API_KEY, api_key) if needs_mt and not mt_disabled else 'off'}). Listening…")
         # Stash live ws for the flip handler.
         if state is not None:
             state["sarvam_ws"] = ws
@@ -3499,19 +3688,9 @@ async def _sarvam_session(client, connect_kwargs: dict, audio_gen,
         # asked for. The two came apart once already — the switch was set and
         # the pipeline never called the translator at all — and the captions
         # looked plausible throughout, so nothing on screen gave it away.
-        if TRANSLATOR == "sarvam":
-            log.info("Translator: Sarvam"
-                     + (" (Mayura, two-hop)" if needs_mt else " (Saaras one-call)"))
-        elif not GEMINI_API_KEY:
-            log.warning(f"Translator: {TRANSLATOR} was requested but there is no "
-                        "GEMINI_API_KEY — every line will come from Mayura")
-        elif not needs_mt:
-            log.error(f"Translator: {TRANSLATOR} was requested but this direction "
-                      "needs no separate translate step, so it will NOT be used")
-        else:
-            log.info(f"Translator: Gemini {GEMINI_MODEL}, Mayura underneath"
-                     + (f", {len(glossary)} glossary terms" if glossary else ", NO glossary")
-                     + (", passage reference loaded" if "published English" in brief else ""))
+        level, path_line = describe_translation_path(
+            pipe, sarvam_key=api_key, brief=brief, glossary=glossary)
+        log.log(level, path_line)
         # The last few English lines, offered to the model for continuity of
         # pronouns and topic. Display target only.
         recent_lines: list[str] = []
@@ -3599,7 +3778,7 @@ async def _sarvam_session(client, connect_kwargs: dict, audio_gen,
                 # read as the briefed translator not being in the path at all
                 # -- during a katha. A label is not evidence, and this one
                 # was actively misleading.
-                log.info(f"translate fan-out ({effective_translator(GEMINI_API_KEY)}) "
+                log.info(f"translate fan-out ({effective_translator(GEMINI_API_KEY, api_key)}) "
                          f"→ {sorted(wanted)} in {mt_ms:.0f}ms total")
             elif wanted:
                 # No Mayura available — substitute source text so
@@ -4045,26 +4224,26 @@ async def _sarvam_session(client, connect_kwargs: dict, audio_gen,
                         if ready:
                             _hand_off(ready)
                     else:
-                        log.info(f"sarvam: empty data msg — inner={inner}")
+                        log.info(f"{speech_tag}: empty data msg — inner={inner}")
                 elif envelope == "events":
                     sig = inner.get("signal_type") or inner.get("event_type") or "?"
                     msg_counts[f"event:{sig}"] = msg_counts.get(f"event:{sig}", 0) + 1
                     if sig == "START_SPEECH":
-                        log.info("sarvam: VAD start")
+                        log.info(f"{speech_tag}: VAD start")
                         speech["in_progress"] = True
                         speech["last_cut"] = time.time()
                         await broadcaster.send({"type": "partial", "text": "…"})
                     elif sig == "END_SPEECH":
-                        log.info("sarvam: VAD end")
+                        log.info(f"{speech_tag}: VAD end")
                         speech["in_progress"] = False
                         await broadcaster.send({"type": "partial", "text": ""})
                     else:
-                        log.info(f"sarvam: event signal_type={sig!r} inner={inner}")
+                        log.info(f"{speech_tag}: event signal_type={sig!r} inner={inner}")
                 elif envelope == "error":
-                    log.error(f"sarvam ERROR: {d}")
+                    log.error(f"{speech_tag} ERROR: {d}")
                 else:
                     msg_counts[envelope] = msg_counts.get(envelope, 0) + 1
-                    log.info(f"sarvam: unknown envelope={envelope!r} d={d}")
+                    log.info(f"{speech_tag}: unknown envelope={envelope!r} d={d}")
         finally:
             # Say the last words of the katha. A session that ends while a
             # sentence is still being assembled must not swallow it.
@@ -4103,9 +4282,9 @@ async def _sarvam_session(client, connect_kwargs: dict, audio_gen,
 
         if msg_counts:
             summary = ", ".join(f"{k}={v}" for k, v in sorted(msg_counts.items()))
-            log.info(f"sarvam session summary: {summary}")
+            log.info(f"{speech_tag} session summary: {summary}")
         else:
-            log.warning("sarvam session summary: NO messages received from Sarvam")
+            log.warning(f"{speech_tag} session summary: NO messages received from the speech service")
 
 
 # ── HTTP handlers ─────────────────────────────────────────────────────────────
@@ -5628,6 +5807,10 @@ async def main(args):
     log.info(f"Overlay      → http://localhost:{args.port}/?overlay=1")
     log.info(f"Open in browser, choose audio source, click Start")
     log.info(f"─────────────────────────────────────────")
+    # Which service will listen, said before anyone presses Start. The
+    # Translator: line (what is really in the path) comes at each capture.
+    log.info(f"Speech service: {speech_service_label()}"
+             + (" — EXPERIMENTAL, untested on live audio" if SPEECH_SERVICE == "gemini" else ""))
     if args.propresenter:
         log.info(f"ProPresenter push: {PP_HOST}:{PP_PORT}")
     n_feeds = len(feed_registry.feeds)
