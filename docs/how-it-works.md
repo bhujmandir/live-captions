@@ -734,12 +734,25 @@ reach the supervisor.
   not latency, not where finals are cut (Saaras's 0.5 s VAD is decision 3's
   whole reason; Gemini Live's endpointing is unmeasured), not terminology in
   either mode, not the `translate` mode's glossary uptake.
-- **The adapter itself is tested elsewhere, if at all.** The tests here inject
-  a fake through `client=`; they prove the supervisor, the ladder and the logs
-  behave with a Gemini-shaped configuration, not that Gemini Live behaves like
-  the fake.
+- **The adapter is tested against a fake, not the service.**
+  `tests/test_gemini_live.py` drives `GeminiLiveClient` against a local fake
+  Live API server — setup, audio, cutting transcripts into finals, rotation,
+  drops — and `tests/test_speech_service.py` drives the supervisor with a fake
+  client. Both prove the code does what the fake expects; neither proves Gemini
+  Live behaves like the fake. Unverified against the real service: that it
+  accepts the key as an `x-goog-api-key` header (the docs show `?key=`; the
+  header is what Google's SDK sends, and keeps the key out of URLs), that it
+  accepts context-window compression on this model, whether it sends
+  `turnComplete` at all, and the close codes the error paths match on.
+- **`translate` mode has no ladder.** The model's English *is* the final, so a
+  sentence it returns no output transcript for — a Sanskrit shloka, a burst of
+  mixed language — puts nothing on screen. That is against the rule that a
+  worse caption beats none, and is the strongest reason `transcribe` is the
+  default.
 - **Rotation without a blank** is the adapter's claim to prove, on a long
-  replay. Nothing in this repo has watched it happen.
+  replay. Nothing in this repo has watched it happen against the real
+  service, and a word spoken across the switch may be lost (there is no audio
+  overlap, to avoid duplicates).
 - **The keep-alive, the lag watchdog, force-flush and the coverage check**
   were tuned against Saaras. Whether their thresholds mean anything against
   Gemini Live is unknown.

@@ -2710,9 +2710,13 @@ _GEMINI_LIVE_GOAWAY_MARGIN_SEC = _env_float("GEMINI_LIVE_GOAWAY_MARGIN_SEC", 3.0
 _GEMINI_LIVE_DRAIN_SEC = _env_float("GEMINI_LIVE_DRAIN_SEC", 3.0)
 # Connect + setup must complete inside this.
 _GEMINI_LIVE_SETUP_TIMEOUT_SEC = _env_float("GEMINI_LIVE_SETUP_TIMEOUT_SEC", 10.0)
-# After flush(), iteration ends once the link is quiet for the idle window, and
-# in any case after this long.
-_GEMINI_LIVE_FLUSH_MAX_SEC = _env_float("GEMINI_LIVE_FLUSH_MAX_SEC", 4.0)
+# After flush(), iteration ends once the link has been quiet for the idle window
+# AND at least FLUSH_MIN has passed, and in any case after FLUSH_MAX. The floor
+# exists because the model's answer to the last audio can take longer than the
+# idle window to START arriving: ending 1s after audioStreamEnd would swallow
+# the last sentence of every replay. Sarvam's equivalent drain allows 5s.
+_GEMINI_LIVE_FLUSH_MIN_SEC = _env_float("GEMINI_LIVE_FLUSH_MIN_SEC", 3.0)
+_GEMINI_LIVE_FLUSH_MAX_SEC = _env_float("GEMINI_LIVE_FLUSH_MAX_SEC", 6.0)
 # WebSocket protocol ping interval. The google-genai SDK runs the websockets
 # library's 20s default against this endpoint, so the service answers pings.
 _GEMINI_LIVE_HEARTBEAT_SEC = _env_float("GEMINI_LIVE_HEARTBEAT_SEC", 30.0)
@@ -2875,11 +2879,16 @@ class GeminiLiveSession:
                     or not getattr(e, "maybe_compression", False)):
                 raise
             log.warning(f"Gemini Live: setup refused with context-window compression "
-                        f"({e}); retrying without it, and not asking again for "
-                        f"{self._model}")
-            _GEMINI_LIVE_NO_COMPRESSION.add(self._model)
+                        f"({e}); retrying without it")
             setup["setup"].pop("contextWindowCompression", None)
-            return await self._open_with(setup)
+            conn = await self._open_with(setup)
+            # Remembered only once the retry has SUCCEEDED. A 1007 can be about
+            # any invalid field; if the retry fails too, compression was not
+            # the problem and must not be switched off for the whole process.
+            log.warning(f"Gemini Live: {self._model} accepted the setup without "
+                        f"compression — not asking for it again")
+            _GEMINI_LIVE_NO_COMPRESSION.add(self._model)
+            return conn
 
     async def _open_with(self, setup: dict) -> _GeminiLiveConnection:
         self._serial += 1
@@ -3155,6 +3164,13 @@ class GeminiLiveSession:
                     self._cut(old, "ahead of the new connection")
         text = conn.buffer.strip()
         conn.buffer = keep if keep.strip() else ""
+        if text and not any(ch.isalnum() for ch in text):
+            # A stray "." or "।" arriving after an idle cut. Downstream it can be
+            # released on its own after the quiet window and reach the hall as a
+            # caption that is nothing but a mark.
+            log.debug(f"Gemini Live: dropping a punctuation-only piece on "
+                      f"#{conn.serial}: {text!r}")
+            text = ""
         if text:
             dur, self._audio_since_final = self._audio_since_final, 0.0
             log.debug(f"Gemini Live: final on #{conn.serial} ({why}): {text!r}")
@@ -3173,6 +3189,14 @@ class GeminiLiveSession:
         elif kind == "ready":
             self._replacement_task = None
             if self._ended or self._closed:
+                self._close_later(conn)
+            elif conn.dead:
+                # It closed before this event was handled, so its "closed"
+                # event was ignored as belonging to no one. Registering it now
+                # would let a later switch move the audio onto a dead socket.
+                self._next_rotation_try_at = self._now() + _GEMINI_LIVE_ROTATE_RETRY_SEC
+                log.warning(f"Gemini Live: replacement connection #{conn.serial} "
+                            f"closed before it could be used ({conn.describe_close()})")
                 self._close_later(conn)
             else:
                 self._replacement = conn
@@ -3222,6 +3246,11 @@ class GeminiLiveSession:
             log.warning(f"Gemini Live: replacement connection #{conn.serial} closed "
                         f"before it was used ({conn.describe_close()})")
             self._replacement = None
+            # Same spacing as a replacement that failed to open. Without it, a
+            # service that accepts the setup and then hangs up (a session or
+            # quota limit) is asked again at once, forever — a tight loop into
+            # a rate limiter, the thing the supervisor's floor exists to stop.
+            self._next_rotation_try_at = self._now() + _GEMINI_LIVE_ROTATE_RETRY_SEC
             return
         if conn is not self._current or self._ended:
             return
@@ -3311,10 +3340,7 @@ class GeminiLiveSession:
                 self._close_later(conn)
         cur = self._current
         if self._flushing_since is not None:
-            last = max([self._flushing_since] + [c.last_piece_at for c in self._connections()
-                                                 if c.last_piece_at is not None])
-            if (now - last >= _GEMINI_LIVE_IDLE_CUT_SEC
-                    or now - self._flushing_since >= _GEMINI_LIVE_FLUSH_MAX_SEC):
+            if now >= self._flush_end_due():
                 for c in self._connections():
                     self._cut(c, "flush complete")
                 self._ended = True
@@ -3334,16 +3360,31 @@ class GeminiLiveSession:
             elif self._switch_deadline is not None and now >= self._switch_deadline:
                 await self._switch("deadline reached mid-speech")
 
+    def _flush_end_due(self) -> float:
+        """When a flushing session may end: quiet for the idle window, not before
+        FLUSH_MIN, and never later than FLUSH_MAX."""
+        since = self._flushing_since
+        last = max([since] + [c.last_piece_at for c in self._connections()
+                              if c.last_piece_at is not None])
+        quiet_end = max(last + _GEMINI_LIVE_IDLE_CUT_SEC, since + _GEMINI_LIVE_FLUSH_MIN_SEC)
+        return min(quiet_end, since + _GEMINI_LIVE_FLUSH_MAX_SEC)
+
     def _next_deadline(self, now: float) -> float | None:
         due: list[float] = []
+        flushing = self._flushing_since is not None
         for conn in self._connections():
             if conn.last_piece_at is not None and (conn.buffer or (
-                    self._replacement is not None and conn is self._current)):
+                    not flushing and self._replacement is not None
+                    and conn is self._current)):
                 due.append(conn.last_piece_at + _GEMINI_LIVE_IDLE_CUT_SEC)
             if conn.retire_at is not None:
                 due.append(conn.retire_at)
-        if self._flushing_since is not None:
-            due.append(self._flushing_since + _GEMINI_LIVE_FLUSH_MAX_SEC)
+        if flushing:
+            # Rotation and switching are off while flushing (_run_timers returns
+            # before them), so their deadlines must not be offered here: a past
+            # one would make __anext__ spin on a zero timeout until the end.
+            due.append(self._flush_end_due())
+            return max(0.0, min(due) - now)
         cur = self._current
         if (cur is not None and not cur.dead and _GEMINI_LIVE_ROTATE_SEC > 0
                 and self._replacement is None and self._replacement_task is None):

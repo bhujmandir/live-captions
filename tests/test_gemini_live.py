@@ -205,6 +205,7 @@ def knobs(monkeypatch):
         ("_GEMINI_LIVE_GOAWAY_MARGIN_SEC", 0.0),
         ("_GEMINI_LIVE_DRAIN_SEC", 0.4),
         ("_GEMINI_LIVE_SETUP_TIMEOUT_SEC", 2.0),
+        ("_GEMINI_LIVE_FLUSH_MIN_SEC", 0.0),
         ("_GEMINI_LIVE_FLUSH_MAX_SEC", 1.0),
         ("_GEMINI_LIVE_ROTATE_RETRY_SEC", 60.0),
         ("_GEMINI_LIVE_COMPRESSION", True),
@@ -611,6 +612,75 @@ async def test_no_replacement_keeps_the_old_socket_until_it_dies(knobs, server):
         await old.close(1011, "deadline exceeded")
         await asyncio.wait_for(reader.task, WAIT)
         assert isinstance(reader.ended_with, wse.ConnectionClosedError)
+
+
+async def test_a_replacement_that_hangs_up_after_setup_is_not_retried_at_once(
+        knobs, server, monkeypatch):
+    """A service that accepts the setup and then closes (a session or quota
+    limit) must not be asked again in a tight loop — the retry spacing applies
+    exactly as it does to a setup that fails outright."""
+    monkeypatch.setattr(live_captions, "_GEMINI_LIVE_ROTATE_SEC", 0.1)
+    monkeypatch.setattr(live_captions, "_GEMINI_LIVE_ROTATE_GRACE_SEC", 60.0)
+    monkeypatch.setattr(live_captions, "_GEMINI_LIVE_IDLE_CUT_SEC", 30.0)
+
+    def reply(conn, n):
+        if n >= 2:
+            asyncio.get_running_loop().call_later(
+                0.05, lambda: asyncio.ensure_future(conn.close(1011, "quota")))
+        return "ok"
+    server.setup_reply = reply
+    async with client(server).speech_to_text_streaming.connect(**CONNECT_KWARGS) as session:
+        reader = Consumer(session)
+        # Mid-sentence, so the replacement is never switched to before it dies.
+        await server.conns[0].heard("વાક્ય ચાલુ છે")
+        await until(lambda: len(server.conns) >= 2, "a replacement attempt")
+        await asyncio.sleep(0.6)
+        assert len(server.conns) == 2, f"{len(server.conns)} connections in 0.6s"
+        assert not reader.task.done()
+
+
+async def test_flush_waits_for_a_tail_that_starts_late(knobs, server, monkeypatch):
+    """The model's answer to the last audio can begin after more than the idle
+    window. Ending on the idle window alone swallowed it."""
+    monkeypatch.setattr(live_captions, "_GEMINI_LIVE_FLUSH_MIN_SEC", 0.8)
+    monkeypatch.setattr(live_captions, "_GEMINI_LIVE_FLUSH_MAX_SEC", 2.0)
+    async with client(server).speech_to_text_streaming.connect(**CONNECT_KWARGS) as session:
+        reader = Consumer(session)
+        conn = server.conns[0]
+        await session.flush()
+        await until(lambda: conn.stream_ended, "audioStreamEnd")
+        await asyncio.sleep(0.3)            # longer than the 0.15s idle window
+        # A non-transcript message wakes the session, as a real stream's
+        # usage reports do. The unfixed code took that wake-up as its cue to
+        # end, the model's answer still on its way.
+        await conn.send({"usageMetadata": {"totalTokenCount": 1}})
+        await asyncio.sleep(0.1)
+        assert not reader.task.done()
+        await conn.heard("છેલ્લું વાક્ય")
+        await asyncio.wait_for(reader.task, WAIT)
+    assert reader.finals == ["છેલ્લું વાક્ય"]
+    assert reader.ended_with == "StopAsyncIteration"
+
+
+async def test_a_punctuation_only_piece_never_becomes_a_final(knobs, server):
+    async with client(server).speech_to_text_streaming.connect(**CONNECT_KWARGS) as session:
+        reader = Consumer(session)
+        conn = server.conns[0]
+        await conn.heard("પહેલું.")
+        await reader.wait_finals(1)
+        await conn.heard(" ।")
+        await asyncio.sleep(0.3)            # past the idle cut
+        await conn.heard(" બીજું વાક્ય.")
+        assert await reader.wait_finals(2) == ["પહેલું.", "બીજું વાક્ય."]
+
+
+async def test_compression_is_not_blamed_when_the_retry_fails_too(knobs, server):
+    server.setup_reply = lambda conn, n: (1007, "invalid translationConfig")
+    with pytest.raises(live_captions.GeminiLiveSetupError):
+        async with client(server).speech_to_text_streaming.connect(**CONNECT_KWARGS):
+            pass
+    assert len(server.conns) == 2                       # it did retry once
+    assert MODEL not in live_captions._GEMINI_LIVE_NO_COMPRESSION
 
 
 # ── end to end, through the real supervisor ───────────────────────────────
