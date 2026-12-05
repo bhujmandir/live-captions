@@ -301,6 +301,25 @@ panel, with a small **"AI-generated subtitles"** label in the bottom-right corne
 `&ailabel=0` to hide the label. Any setting in the URL wins over the defaults. If an old
 overlay URL carries `lines=1`, take it out, or you will get one line.
 
+**Profiles — the short URL.** Rather than carry every setting in the URL, name a profile:
+
+```
+http://<the machine's address>:8765/?overlay=1&profile=hall
+```
+
+Two ship with the tool, in `profiles.builtin.json`: **`hall`** (two lines, 64px at weight 600,
+the 25% panel, the AI label) and **`fullscreen`** (eight lines filling the frame, no panel).
+Save your own, or change a built-in, from the operator page's settings; each is a file in
+`data/profiles/` on the captions PC (not tracked, so an update does not overwrite it). A saved
+profile with a built-in's name replaces it; deleting it brings the built-in back.
+
+The point is that the look can now change without touching vMix: re-save the profile at the
+desk and the overlay picks it up **the next time the page loads** (not while it is showing).
+Settings in the URL still win over the profile, so `?overlay=1&profile=hall&fs=80` is the hall
+look at 80px. A profile name that does not exist shows the default layout, never a blank
+screen, and the server log and `/api/overlay-status` (`profile_warnings`) say which surface
+asked for it.
+
 **vMix** — add a **Web Browser** input with that URL, and place it on an overlay channel.
 vMix keeps the URL saved in its preset, not one changed by hand later, so put the settings you
 want in the URL itself and save the preset. The hall used `?overlay=1&lines=2&fs=64&fw=600&tbg=25&panel=1&ailabel=1`.

@@ -1,4 +1,7 @@
-import type { Feed, Rule, VodJob, VodRange, AudioDevice, WsMsg, SessionMeta, SessionDetail, AppConfig } from "./types";
+import type {
+  Feed, Rule, VodJob, VodRange, AudioDevice, WsMsg, SessionMeta, SessionDetail, AppConfig,
+  ProfileEntry, ProfileDeleteResult, OverlayStatus,
+} from "./types";
 import { useStore } from "./store";
 
 // Single WebSocket, reconnects automatically on close.
@@ -134,6 +137,31 @@ async function jdelete<T>(url: string): Promise<T> {
   if (!r.ok) throw new Error(await r.text());
   return r.json();
 }
+async function jput<T>(url: string, body: unknown): Promise<T> {
+  const r = await fetch(url, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  if (!r.ok) throw new Error(await r.text());
+  return r.json();
+}
+
+/**
+ * The human-readable part of a failed request.
+ *
+ * The helpers above throw the response body verbatim, and the server answers
+ * a refusal with `{"error": "..."}` — so the operator would otherwise read raw
+ * JSON. Falls back to whatever text there was.
+ */
+export function apiErrorMessage(e: unknown): string {
+  const text = e instanceof Error ? e.message : String(e);
+  try {
+    const body = JSON.parse(text);
+    if (body && typeof body.error === "string" && body.error) return body.error;
+  } catch { /* not JSON — the text is the message */ }
+  return text || "Request failed";
+}
 
 // ── Devices + capture ──────────────────────────────────────────────
 export const api = {
@@ -189,4 +217,17 @@ export const api = {
   listSessions:   () => jget<{ sessions: SessionMeta[] }>("/api/sessions"),
   getSession:     (id: string) => jget<SessionDetail>(`/api/sessions/${encodeURIComponent(id)}`),
   deleteSession:  (id: string) => jdelete(`/api/sessions/${encodeURIComponent(id)}`),
+
+  // Caption profiles — named display settings an overlay loads with
+  // `?overlay=1&profile=<name>`. Saved on the server, applied by the page on
+  // its next load (no live push).
+  listProfiles:  () => jget<{ profiles: ProfileEntry[] }>("/api/profiles"),
+  getProfile:    (name: string) => jget<ProfileEntry>(`/api/profiles/${encodeURIComponent(name)}`),
+  saveProfile:   (name: string, settings: Record<string, unknown>) =>
+                    jput<ProfileEntry>(`/api/profiles/${encodeURIComponent(name)}`, { settings }),
+  deleteProfile: (name: string) =>
+                    jdelete<ProfileDeleteResult>(`/api/profiles/${encodeURIComponent(name)}`),
+
+  // What every caption surface reports it is showing, plus profile warnings.
+  overlayStatus: () => jget<OverlayStatus>("/api/overlay-status"),
 };

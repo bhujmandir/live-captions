@@ -17,8 +17,11 @@ import {
   estimateCharsPerLine,
   scrollColumn,
   columnRows,
+  scrollStep,
 } from "./fit";
 import { DEFAULTS, PRESETS, panelHeight, PANEL_PADDING_Y } from "./settings";
+import { overlayUnderTest, final } from "./testing";
+import { LINE_MIN_DWELL_MS } from "./store";
 
 describe("linesThatFit", () => {
   it("counts whole lines only — a half-visible line is a clipped line", () => {
@@ -500,5 +503,97 @@ describe("the line being built stays off the hall screen", () => {
 
     expect(c.buildingRow).toBeGreaterThan(2);
     expect(seenRows(c.rows.length, 2)).not.toContain(c.buildingRow);
+  });
+});
+
+describe("the screen fills from the top without moving", () => {
+  // 🔴 The jitter. While the screen was filling, every new line counted as a
+  // scroll: the column snapped to its start with nothing in the departed slot,
+  // so every line already up dropped one row and slid back to where it was. On
+  // an eight-line screen that is seven jolts before it settles. A full screen
+  // never shows it, and neither did the two-line demo.
+
+  /** Every change of the hall's lines, as the renderer would snapshot them. */
+  function steps(o: ReturnType<typeof overlayUnderTest>, run: () => void) {
+    const seen: { prev: string[]; next: string[] }[] = [];
+    const off = o.store.subscribe((st, before) => {
+      if (st.visibleLines !== before.visibleLines) {
+        seen.push({ prev: before.visibleLines, next: st.visibleLines });
+      }
+    });
+    run();
+    off();
+    return seen;
+  }
+
+  it("never slides while the real store fills the screen, at any line count", () => {
+    for (const maxLines of [1, 2, 3, 4, 6, 8]) {
+      const o = overlayUnderTest();
+      o.setVisibleLines(maxLines);
+      const changes = steps(o, () => {
+        for (let i = 0; i < maxLines; i++) {
+          o.send(final(`Sentence number ${i} ends here.`));
+          o.advance(LINE_MIN_DWELL_MS + 250);
+        }
+      });
+
+      expect(o.lines().length).toBe(maxLines);
+      expect(changes.length).toBe(maxLines);
+      for (const c of changes) expect(scrollStep(c.prev, c.next)).toEqual({ entered: false, departed: "" });
+    }
+  });
+
+  it("slides once the screen is full, with the old top line leaving", () => {
+    for (const maxLines of [1, 2, 8]) {
+      const o = overlayUnderTest();
+      o.setVisibleLines(maxLines);
+      for (let i = 0; i < maxLines; i++) {
+        o.send(final(`Sentence number ${i} ends here.`));
+        o.advance(LINE_MIN_DWELL_MS + 250);
+      }
+      const top = o.lines()[0];
+      const changes = steps(o, () => {
+        o.send(final("The one that pushes."));
+        o.advance(LINE_MIN_DWELL_MS + 250);
+      });
+
+      expect(changes.length).toBe(1);
+      expect(scrollStep(changes[0].prev, changes[0].next)).toEqual({ entered: true, departed: top });
+    }
+  });
+
+  it("does not slide the second line after a silence clear", () => {
+    // The hall's own two-line overlay: after every pause the screen refills
+    // from empty, and the second line used to jolt the first.
+    expect(scrollStep([], ["first after the pause"])).toEqual({ entered: false, departed: "" });
+    expect(scrollStep(["first after the pause"], ["first after the pause", "second"]))
+      .toEqual({ entered: false, departed: "" });
+  });
+
+  it("does not slide on a clear", () => {
+    expect(scrollStep(["a", "b"], [])).toEqual({ entered: false, departed: "" });
+  });
+
+  it("slides a repeated line onto a full screen", () => {
+    // A caption can repeat a line word for word. The rows still all move up,
+    // so it is still a scroll — the old rule compared the last line's text and
+    // jumped instead.
+    expect(scrollStep(["a", "b"], ["b", "b"])).toEqual({ entered: true, departed: "a" });
+    expect(scrollStep(["a"], ["b"])).toEqual({ entered: true, departed: "a" });
+  });
+
+  it("does not slide a repeated line landing in an empty row", () => {
+    expect(scrollStep(["a"], ["a", "a"])).toEqual({ entered: false, departed: "" });
+  });
+
+  it("does not slide when the box shrinks or grows", () => {
+    // `setMaxVisibleLines` always hands back a new array, so the renderer sees
+    // a change even when the lines are the same ones.
+    expect(scrollStep(["a", "b", "c"], ["b", "c"])).toEqual({ entered: false, departed: "" });
+    expect(scrollStep(["a", "b"], ["a", "b"])).toEqual({ entered: false, departed: "" });
+  });
+
+  it("does not slide the wrong line out when two pushes arrive as one change", () => {
+    expect(scrollStep(["a", "b"], ["c", "d"])).toEqual({ entered: false, departed: "" });
   });
 });

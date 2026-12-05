@@ -1,7 +1,9 @@
 // Caption-display settings. Persisted to localStorage under
-// `captions-settings`; URL params (overlay mode) override on load.
+// `captions-settings`; a caption profile (`?profile=`), then URL params
+// (overlay mode), override on load.
 // If you add a field, mirror it in buildOverlayUrl below so it round-trips
-// through the minted PP Web Object URL.
+// through the minted PP Web Object URL — and, if it changes what the overlay
+// displays, in PROFILE_KEYS (and the server's profile allowlist) too.
 
 import { params, origin, readStored, writeStored } from "./env";
 
@@ -266,12 +268,265 @@ function clampNum(v: string | null, lo: number, hi: number, fallback: number): n
   return Math.max(lo, Math.min(hi, n));
 }
 
-// Hydrate settings. Order of precedence: defaults → localStorage → URL
-// params (URL wins so overlay URLs from PP override everything).
+// Hydrate settings. Order of precedence: defaults → localStorage → URL params
+// (URL wins so overlay URLs from PP override everything). A URL that names a
+// caption profile skips localStorage: defaults → profile → URL. See
+// `resolveSettings` for why.
 export function loadSettings(): Settings {
-  const s = hydrateStored(readStored(STORAGE_KEY));
+  return resolveSettings(readStored(STORAGE_KEY), readInlinedProfile(), params());
+}
 
-  return applyOverlayParams(s, params());
+/**
+ * The whole load order as one pure function.
+ *
+ * No profile named: defaults → stored → URL, exactly as before profiles.
+ * A profile named: defaults → profile → URL, and what is stored is NOT read.
+ *
+ * 🔴 Why a profile page ignores localStorage. A profile is partial — the
+ * built-in `hall` names seven settings — and vMix's browser inputs share one
+ * storage. Layered over stored settings, `hall` inherited whatever area the
+ * last overlay to write storage had: load `fullscreen` once and `hall` came up
+ * full-frame. Found on a real page, not by a test: the missing-profile case
+ * had only ever been asserted with nothing stored. A named profile means the
+ * same layout on every machine, whatever that browser has seen before.
+ *
+ * Pure for the same reason `applyOverlayParams` is. The precedence is the
+ * contract that lets a short `?profile=hall` URL and every long URL already
+ * pasted into vMix coexist, and a precedence bug is invisible from the
+ * operator's chair — it only shows on the hall screen.
+ *
+ * A profile the server could not find contributes nothing: the layers under it
+ * stand, which with nothing stored is the defaults. Never blank.
+ */
+export function resolveSettings(
+  stored: string | null,
+  profile: InlinedProfile | null,
+  qp: URLSearchParams,
+): Settings {
+  if (!profile) return applyOverlayParams(hydrateStored(stored), qp);
+  const base = hydrateStored(null);
+  const withProfile = profile.found ? applyProfile(base, profile.settings) : base;
+  return applyOverlayParams(withProfile, qp);
+}
+
+// ── Caption profiles ────────────────────────────────────────────────
+//
+// A named, server-stored set of display settings, so a vMix input can hold
+// `/?overlay=1&profile=hall` instead of a long query string. The server
+// inlines the resolved profile into index.html as `window.__CAPTION_PROFILE__`
+// before the bundle runs, so the overlay never waits on a fetch to know its
+// layout — the same reason the overlay does not wait on /api/config.
+//
+// Takes effect on the next page load only. There is no live push: the hall
+// screen changes when somebody reloads it, not when somebody saves.
+
+/**
+ * Every setting a profile may carry, and nothing else.
+ *
+ * Display settings only. The Sarvam and audio-gate knobs belong to the desk
+ * that starts the capture, not to a surface that shows it, and a profile that
+ * could change the speech model from a vMix input would be a second place to
+ * look when the model is wrong.
+ */
+export const PROFILE_KEYS = [
+  "lines",
+  "areaX", "areaY", "areaW", "areaH",
+  "blockEnabled", "blockX", "blockY", "blockW", "blockH",
+  "fontSize", "fontWeight", "fontFamily", "bg",
+  "overlayFitWidth", "textBgOpacity", "panelFixed", "aiLabel",
+  "lineMinDwellSec", "captionMaxDwellSec",
+] as const;
+
+export type ProfileKey = (typeof PROFILE_KEYS)[number];
+export type ProfileSettings = Partial<Pick<Settings, ProfileKey>>;
+export type ProfileSource = "builtin" | "saved" | "modified";
+
+/** What the server inlines as `window.__CAPTION_PROFILE__`. */
+export type InlinedProfile = {
+  name: string;
+  found: boolean;
+  source: ProfileSource | null;
+  settings: Record<string, unknown> | null;
+};
+
+/** What a surface reports about its profile: which one it asked for, and whether it got it. */
+export type ProfileStatus = { name: string; found: boolean } | null;
+
+/** Lower-case, digits and hyphens; 1–32 characters; no leading hyphen. Same as the server. */
+export const PROFILE_NAME_RE = /^[a-z0-9][a-z0-9-]{0,31}$/;
+
+export function isValidProfileName(name: string): boolean {
+  return PROFILE_NAME_RE.test(name);
+}
+
+// Per-key acceptance rule. The ranges are the ones `applyOverlayParams` clamps
+// to, so a profile can express exactly what a URL can and nothing it cannot.
+type ProfileRule =
+  | { kind: "int"; lo: number; hi: number }
+  | { kind: "num"; lo: number; hi: number }
+  | { kind: "coord" }          // any finite number — a position on the stage
+  | { kind: "extent" }         // a finite number above zero — a width or height
+  | { kind: "bool" }
+  | { kind: "font" }
+  | { kind: "css" };
+
+// `Record<ProfileKey, …>` so a key added to PROFILE_KEYS without a rule is a
+// type error, not a setting that is silently never applied.
+const PROFILE_RULES: Record<ProfileKey, ProfileRule> = {
+  lines:              { kind: "int", lo: 1, hi: 10 },
+  areaX:              { kind: "coord" },
+  areaY:              { kind: "coord" },
+  areaW:              { kind: "extent" },
+  areaH:              { kind: "extent" },
+  blockEnabled:       { kind: "bool" },
+  blockX:             { kind: "coord" },
+  blockY:             { kind: "coord" },
+  blockW:             { kind: "extent" },
+  blockH:             { kind: "extent" },
+  fontSize:           { kind: "int", lo: 8, hi: 200 },
+  fontWeight:         { kind: "int", lo: 100, hi: 900 },
+  fontFamily:         { kind: "font" },
+  bg:                 { kind: "css" },
+  overlayFitWidth:    { kind: "bool" },
+  textBgOpacity:      { kind: "num", lo: 0, hi: 1 },
+  panelFixed:         { kind: "bool" },
+  aiLabel:            { kind: "bool" },
+  lineMinDwellSec:    { kind: "num", lo: 0.25, hi: 10 },
+  captionMaxDwellSec: { kind: "num", lo: 1, hi: 120 },
+};
+
+const PRESET_FIELDS: ReadonlyArray<keyof Settings> =
+  ["areaX", "areaY", "areaW", "areaH", "fontSize", "fontWeight", "lines"];
+
+/** The accepted value for `key`, or undefined when `v` is not acceptable. */
+function acceptProfileValue(key: ProfileKey, v: unknown): unknown {
+  const rule = PROFILE_RULES[key];
+  switch (rule.kind) {
+    case "int":
+      if (typeof v !== "number" || !Number.isFinite(v)) return undefined;
+      // Truncated like `parseInt` does for the URL form, then clamped.
+      return Math.max(rule.lo, Math.min(rule.hi, Math.trunc(v)));
+    case "num":
+      if (typeof v !== "number" || !Number.isFinite(v)) return undefined;
+      return Math.max(rule.lo, Math.min(rule.hi, v));
+    case "coord":
+      return typeof v === "number" && Number.isFinite(v) ? v : undefined;
+    case "extent":
+      // A zero-width caption area is a blank caption bar. Refused here so a
+      // bad profile falls back to the layer beneath it rather than to nothing.
+      return typeof v === "number" && Number.isFinite(v) && v > 0 ? v : undefined;
+    case "bool":
+      return typeof v === "boolean" ? v : undefined;
+    case "font":
+      return typeof v === "string" && CAPTION_FONTS.some((f) => f.id === v) ? v : undefined;
+    case "css":
+      return typeof v === "string" && v.trim() !== "" ? v : undefined;
+  }
+}
+
+/**
+ * Apply a profile's settings on top of `base`.
+ *
+ * 🔴 Pure, exported, and never throws, because the input came over the wire
+ * into the one surface with no recovery. Only allowlisted keys are copied;
+ * each must have the right type and is clamped to the range the overlay URL
+ * allows. Anything else is ignored and the layer beneath it stands — so a
+ * malformed profile costs a setting, never the caption bar, and never a NaN in
+ * a style attribute (which the browser drops without a word).
+ */
+export function applyProfile(
+  base: Settings,
+  profile: ProfileSettings | Record<string, unknown> | null | undefined,
+): Settings {
+  const s: Settings = { ...base };
+  if (!profile || typeof profile !== "object" || Array.isArray(profile)) return s;
+  let touchedPreset = false;
+  for (const k of PROFILE_KEYS) {
+    let v: unknown;
+    try {
+      if (!Object.prototype.hasOwnProperty.call(profile, k)) continue;
+      v = acceptProfileValue(k, (profile as Record<string, unknown>)[k]);
+    } catch {
+      continue;   // a getter that throws is garbage like any other
+    }
+    if (v === undefined) continue;
+    (s as any)[k] = v;
+    if (PRESET_FIELDS.includes(k)) touchedPreset = true;
+  }
+  // Keep the preset dropdown honest about the geometry it now shows.
+  if (touchedPreset) s.layoutPreset = inferLayoutPreset(s);
+  return s;
+}
+
+/**
+ * The profile-able subset of `s`, for saving as a profile.
+ *
+ * Passed through the same rules `applyProfile` loads with, so what is saved is
+ * exactly what an overlay loading it would show — and so the server, which
+ * refuses a fractional font size or an out-of-range dwell outright, is never
+ * sent one because a drag or a scrub left the preview holding it.
+ */
+export function profileSettings(s: Settings): ProfileSettings {
+  const pick = (src: Settings) => {
+    const out: Record<string, unknown> = {};
+    for (const k of PROFILE_KEYS) out[k] = src[k];
+    return out;
+  };
+  return pick(applyProfile(s, pick(s))) as ProfileSettings;
+}
+
+/**
+ * Validate whatever is sitting in `window.__CAPTION_PROFILE__`.
+ *
+ * Pure and defensive: the global is written by the server into the page, and
+ * an older or newer server may write something this bundle does not expect.
+ */
+export function parseInlinedProfile(raw: unknown): InlinedProfile | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const r = raw as Record<string, unknown>;
+  if (typeof r.name !== "string" || r.name === "") return null;
+  const source = r.source === "builtin" || r.source === "saved" || r.source === "modified"
+    ? r.source : null;
+  const settings = r.settings && typeof r.settings === "object" && !Array.isArray(r.settings)
+    ? r.settings as Record<string, unknown> : null;
+  return { name: r.name, found: r.found === true && settings !== null, source, settings };
+}
+
+/**
+ * The profile this page was loaded with, or null when the URL names none.
+ *
+ * When the URL names a profile but no inlined copy arrived — the Vite dev
+ * server, or a server that predates profiles — it is reported as not found,
+ * so the desk hears about it rather than the hall silently showing defaults.
+ */
+export function readInlinedProfile(): InlinedProfile | null {
+  // A profile is an OVERLAY setting, and the server inlines one only for
+  // `overlay=1`. Without this, the operator page opened at `/?profile=x`
+  // would drop the operator's saved layout and raise a desk warning about a
+  // profile nobody asked the hall to show.
+  if (params().get("overlay") !== "1") return null;
+  let raw: unknown;
+  try {
+    raw = typeof window === "undefined" ? undefined : (window as any).__CAPTION_PROFILE__;
+  } catch {
+    raw = undefined;
+  }
+  const parsed = parseInlinedProfile(raw);
+  if (parsed) return parsed;
+  const asked = params().get("profile");
+  return asked ? { name: asked, found: false, source: null, settings: null } : null;
+}
+
+/** What this surface reports to /api/overlay-report: which profile, and whether it was found. */
+export const overlayProfile: ProfileStatus = (() => {
+  const p = readInlinedProfile();
+  return p ? { name: p.name, found: p.found } : null;
+})();
+
+/** The short overlay URL for a profile — what goes into the vMix browser input. */
+export function buildProfileUrl(name: string, base?: string): string {
+  const root = base ?? origin();
+  return `${root}/?overlay=1&profile=${encodeURIComponent(name)}`;
 }
 
 /**
@@ -329,6 +584,11 @@ export function applyOverlayParams(base: Settings, qp: URLSearchParams): Setting
 }
 
 export function saveSettings(s: Settings): void {
+  // 🔴 The overlay never writes. It is configured by its URL; storage is the
+  // operator's. An overlay that saved on first load stored its whole URL —
+  // and every other overlay sharing that browser (vMix inputs do) then read
+  // it as its own baseline.
+  if (isOverlay) return;
   writeStored(STORAGE_KEY, JSON.stringify({
     ...s, [SCHEMA_FIELD]: SETTINGS_SCHEMA, [MODEL_DEFAULT_FIELD]: DEFAULTS.sarvamModel,
   }));

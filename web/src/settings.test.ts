@@ -12,6 +12,9 @@ import {
   TEXT_PANEL_DEFAULT_OPACITY, toggleTextPanel,
   panelHeight, panelRadius, PANEL_PADDING_Y,
   hydrateStored, SETTINGS_SCHEMA, saveSettings,
+  applyProfile, profileSettings, resolveSettings, parseInlinedProfile, readInlinedProfile,
+  overlayProfile, buildProfileUrl, isValidProfileName, PROFILE_KEYS, CAPTION_FONTS,
+  type Settings, type InlinedProfile,
 } from "./settings";
 
 describe("importing without a browser", () => {
@@ -389,5 +392,228 @@ describe("the lag watchdog", () => {
     // 10-38% and drifted 11 minutes. The replay reconnected once, in singing.
     expect(DEFAULTS.sarvamMinCoverage).toBe(0.4);
     expect(DEFAULTS.sarvamLagLimitSec).toBe(20);
+  });
+});
+
+describe("caption profiles", () => {
+  // A stored blob as saveSettings writes it, without touching localStorage.
+  const stamped = (over: Partial<Settings>) =>
+    JSON.stringify({ ...DEFAULTS, ...over, __schema: SETTINGS_SCHEMA, __sarvamDefault: DEFAULTS.sarvamModel });
+  const found = (settings: Record<string, unknown>): InlinedProfile =>
+    ({ name: "hall", found: true, source: "saved", settings });
+
+  it("copies only allowlisted keys", () => {
+    const s = applyProfile(DEFAULTS, {
+      fontSize: 70, sarvamModel: "evil", source: "en-IN", silencePct: 99,
+      layoutPreset: "large", __proto__: { fontSize: 1 }, nonsense: 1,
+    } as any);
+
+    expect(s.fontSize).toBe(70);
+    expect(s.sarvamModel).toBe(DEFAULTS.sarvamModel);
+    expect(s.source).toBe(DEFAULTS.source);
+    expect(s.silencePct).toBe(DEFAULTS.silencePct);
+  });
+
+  it("refuses wrong types and keeps the layer beneath", () => {
+    const s = applyProfile(DEFAULTS, {
+      lines: "3", fontSize: null, blockEnabled: "false", panelFixed: 1,
+      fontFamily: "comic-sans", bg: "", areaX: "10", textBgOpacity: "0.5",
+      aiLabel: "yes", areaW: 0, areaH: -5, blockW: Infinity,
+    });
+
+    for (const k of PROFILE_KEYS) expect(s[k]).toEqual(DEFAULTS[k]);
+  });
+
+  it("clamps to the same ranges the overlay URL does", () => {
+    const hi = applyProfile(DEFAULTS, {
+      lines: 99, fontSize: 9999, fontWeight: 5000, textBgOpacity: 7,
+      lineMinDwellSec: 100, captionMaxDwellSec: 1e6,
+    });
+    const lo = applyProfile(DEFAULTS, {
+      lines: -2, fontSize: 1, fontWeight: 0, textBgOpacity: -1,
+      lineMinDwellSec: 0, captionMaxDwellSec: 0,
+    });
+
+    expect([hi.lines, hi.fontSize, hi.fontWeight, hi.textBgOpacity, hi.lineMinDwellSec, hi.captionMaxDwellSec])
+      .toEqual([10, 200, 900, 1, 10, 120]);
+    expect([lo.lines, lo.fontSize, lo.fontWeight, lo.textBgOpacity, lo.lineMinDwellSec, lo.captionMaxDwellSec])
+      .toEqual([1, 8, 100, 0, 0.25, 1]);
+    // The URL form agrees on the same extremes.
+    const url = applyOverlayParams(DEFAULTS, new URLSearchParams("lines=99&fs=9999&fw=5000&dwell=100&maxdwell=1e6"));
+    expect([url.lines, url.fontSize, url.fontWeight, url.lineMinDwellSec, url.captionMaxDwellSec])
+      .toEqual([hi.lines, hi.fontSize, hi.fontWeight, hi.lineMinDwellSec, hi.captionMaxDwellSec]);
+  });
+
+  it("truncates integer settings rather than carrying a fraction into the layout", () => {
+    expect(applyProfile(DEFAULTS, { lines: 2.9, fontSize: 60.7 })).toMatchObject({ lines: 2, fontSize: 60 });
+  });
+
+  it("never throws and never yields NaN, whatever arrives", () => {
+    const garbage: unknown[] = [
+      null, undefined, 0, "", "hall", [], [1, 2], true,
+      { fontSize: NaN, lines: NaN, textBgOpacity: NaN, areaX: NaN, lineMinDwellSec: -Infinity },
+      Object.create(null),
+      { get fontSize() { throw new Error("boom"); } },
+    ];
+    for (const g of garbage) {
+      const s = applyProfile(DEFAULTS, g as any);
+      for (const k of PROFILE_KEYS) {
+        if (typeof s[k] === "number") expect(Number.isFinite(s[k])).toBe(true);
+      }
+      expect(s).toEqual(DEFAULTS);
+    }
+  });
+
+  it("does not mutate the base", () => {
+    const base = { ...DEFAULTS };
+    applyProfile(base, { fontSize: 99 });
+    expect(base).toEqual(DEFAULTS);
+  });
+
+  it("re-reads the preset from the geometry it applied", () => {
+    expect(applyProfile(DEFAULTS, { fontSize: 61 }).layoutPreset).toBe("custom");
+    expect(applyProfile({ ...DEFAULTS, layoutPreset: "custom" },
+      { areaX: 360, areaY: 880, areaW: 1200, areaH: 160, fontSize: 36, fontWeight: 500, lines: 2 },
+    ).layoutPreset).toBe("small");
+  });
+
+  it("round-trips every profile key through profileSettings and back", () => {
+    // Every key non-default, so a key that saves but does not apply fails here.
+    const sent: Settings = {
+      ...DEFAULTS,
+      lines: 3, areaX: 101, areaY: 202, areaW: 1303, areaH: 404,
+      blockEnabled: false, blockX: 505, blockY: 606, blockW: 707, blockH: 88,
+      fontSize: 63, fontWeight: 700, fontFamily: "georgia", bg: "#123456",
+      overlayFitWidth: true, textBgOpacity: 0.6, panelFixed: false, aiLabel: false,
+      lineMinDwellSec: 2.5, captionMaxDwellSec: 33,
+    };
+    for (const k of PROFILE_KEYS) expect(sent[k], k).not.toEqual(DEFAULTS[k]);
+
+    const saved = JSON.parse(JSON.stringify(profileSettings(sent)));
+    expect(Object.keys(saved).sort()).toEqual([...PROFILE_KEYS].sort());
+    const back = applyProfile(DEFAULTS, saved);
+
+    for (const k of PROFILE_KEYS) expect(back[k], k).toEqual(sent[k]);
+  });
+
+  it("saves only values the server will accept", () => {
+    // A scrub or a drag can leave the preview holding a fractional font size
+    // or an out-of-range dwell; the server refuses both outright.
+    const saved = profileSettings({ ...DEFAULTS, fontSize: 56.6, lines: 0, lineMinDwellSec: 0.1, textBgOpacity: 1.4 });
+    expect(saved).toMatchObject({ fontSize: 56, lines: 1, lineMinDwellSec: 0.25, textBgOpacity: 1 });
+  });
+
+  it("only lists real fonts and real Settings fields", () => {
+    for (const k of PROFILE_KEYS) expect(k in DEFAULTS).toBe(true);
+    expect(CAPTION_FONTS.some((f) => f.id === "georgia")).toBe(true);
+  });
+
+  describe("load order: defaults, stored (no profile only), profile, URL", () => {
+    it("a profile page does not read stored settings at all", () => {
+      const s = resolveSettings(stamped({ fontSize: 40, lines: 4 }), found({ fontSize: 70 }), new URLSearchParams());
+      expect(s.fontSize).toBe(70);
+      expect(s.lines).toBe(DEFAULTS.lines);   // the profile is silent on it: default, not stored
+    });
+
+    it("a partial profile does not inherit another overlay's layout from shared storage", () => {
+      // vMix inputs share one storage. `fullscreen` loaded first must not
+      // leave `hall` rendering full-frame.
+      const leftByFullscreen = stamped({ lines: 8, areaX: 80, areaY: 60, areaW: 1760, areaH: 940, fontSize: 72 });
+      const hall = found({ lines: 2, fontSize: 64, fontWeight: 600, textBgOpacity: 0.25, panelFixed: true, aiLabel: true, blockEnabled: false });
+      const s = resolveSettings(leftByFullscreen, hall, new URLSearchParams("overlay=1&profile=hall"));
+      expect([s.areaX, s.areaY, s.areaW, s.areaH]).toEqual([DEFAULTS.areaX, DEFAULTS.areaY, DEFAULTS.areaW, DEFAULTS.areaH]);
+      expect(s.lines).toBe(2);
+    });
+
+    it("with no profile, stored still applies exactly as before", () => {
+      const s = resolveSettings(stamped({ fontSize: 40 }), null, new URLSearchParams("overlay=1"));
+      expect(s.fontSize).toBe(40);
+    });
+
+    it("URL beats profile, so every long URL keeps meaning what it said", () => {
+      const s = resolveSettings(
+        stamped({ fontSize: 40 }),
+        found({ fontSize: 70, panelFixed: true, textBgOpacity: 0.5 }),
+        new URLSearchParams("overlay=1&profile=hall&fs=90&panel=0"),
+      );
+      expect(s.fontSize).toBe(90);
+      expect(s.panelFixed).toBe(false);
+      expect(s.textBgOpacity).toBe(0.5);
+    });
+
+    it("an old long URL with no profile is unchanged by this feature", () => {
+      const qp = new URLSearchParams(buildOverlayUrl({ ...DEFAULTS, fontSize: 61, lines: 3 }, "http://x").split("?")[1]);
+      expect(resolveSettings(null, null, qp)).toEqual(applyOverlayParams(hydrateStored(null), qp));
+    });
+
+    it("a profile the server could not find yields the defaults, not a blank", () => {
+      const missing: InlinedProfile = { name: "hall", found: false, source: null, settings: null };
+      expect(resolveSettings(null, missing, new URLSearchParams("overlay=1&profile=hall"))).toEqual(DEFAULTS);
+      // …including when this browser has stored something else.
+      expect(resolveSettings(stamped({ lines: 8, fontSize: 72 }), missing, new URLSearchParams("overlay=1&profile=hall"))).toEqual(DEFAULTS);
+    });
+
+    it("a not-found profile is ignored even if it carries settings", () => {
+      const odd: InlinedProfile = { name: "hall", found: false, source: null, settings: { fontSize: 70 } };
+      expect(resolveSettings(null, odd, new URLSearchParams()).fontSize).toBe(DEFAULTS.fontSize);
+    });
+  });
+
+  describe("the inlined profile", () => {
+    it("parses the shape the server writes", () => {
+      expect(parseInlinedProfile({ name: "hall", found: true, source: "builtin", settings: { fontSize: 60 } }))
+        .toEqual({ name: "hall", found: true, source: "builtin", settings: { fontSize: 60 } });
+    });
+
+    it("treats anything malformed as absent or not found", () => {
+      for (const g of [null, undefined, "hall", 3, [], {}, { name: "" }, { name: 5, found: true }]) {
+        expect(parseInlinedProfile(g)).toBeNull();
+      }
+      expect(parseInlinedProfile({ name: "hall", found: true, settings: "x" })!.found).toBe(false);
+      expect(parseInlinedProfile({ name: "hall", found: "yes", settings: {} })!.found).toBe(false);
+      expect(parseInlinedProfile({ name: "hall", found: true, source: "bogus", settings: {} })!.source).toBeNull();
+    });
+
+    it("reads nothing off-browser, and reports no profile", () => {
+      expect(readInlinedProfile()).toBeNull();
+      expect(overlayProfile).toBeNull();
+    });
+
+    it("reads window.__CAPTION_PROFILE__ when there is one", () => {
+      const g = globalThis as any;
+      g.window = { __CAPTION_PROFILE__: { name: "hall", found: true, source: "saved", settings: { lines: 3 } } };
+      g.location = { search: "?overlay=1&profile=hall", origin: "http://x" };
+      try {
+        expect(readInlinedProfile()).toEqual({ name: "hall", found: true, source: "saved", settings: { lines: 3 } });
+      } finally {
+        delete g.window;
+        delete g.location;
+      }
+    });
+
+    it("means nothing without overlay=1 — the operator page keeps its own layout and raises no warning", () => {
+      const g = globalThis as any;
+      g.window = { __CAPTION_PROFILE__: { name: "hall", found: true, source: "saved", settings: { lines: 3 } } };
+      g.location = { search: "?profile=hall", origin: "http://x" };
+      try {
+        expect(readInlinedProfile()).toBeNull();
+      } finally {
+        delete g.window;
+        delete g.location;
+      }
+    });
+  });
+
+  it("mints the short URL", () => {
+    expect(buildProfileUrl("hall", "http://hall-pc:8765")).toBe("http://hall-pc:8765/?overlay=1&profile=hall");
+    const qp = new URLSearchParams(buildProfileUrl("side-screen-2", "http://x").split("?")[1]);
+    expect(qp.get("overlay")).toBe("1");
+    expect(qp.get("profile")).toBe("side-screen-2");
+  });
+
+  it("validates names the same way the server does", () => {
+    for (const ok of ["hall", "a", "0", "side-screen-2", "a".repeat(32)]) expect(isValidProfileName(ok), ok).toBe(true);
+    for (const bad of ["", "-hall", "Hall", "hall_1", "hall 1", "a".repeat(33), "../x", "hall/x"])
+      expect(isValidProfileName(bad), bad).toBe(false);
   });
 });

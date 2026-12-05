@@ -318,6 +318,20 @@ or text stranded mid-slide. That property is why it is one transform on a column
 rather than a per-line animation. `transform` and `transition` are both fine
 unprefixed on Chromium 51.
 
+🔴 **The column slides ONLY when a line leaves the top. A screen that is still
+filling does not move.** A line arriving while there is an empty row lands in
+that row, at rest, and nothing else on screen changes position. It used to count
+any new last line as a scroll, so on a screen that was not yet full the column
+snapped to 0 with an empty departed slot — every line already up dropped one row
+and slid back to where it had been. Once per line until the screen filled: seven
+jolts on a full-screen eight-line overlay, and one on the hall's two-line overlay
+on the second line after every silence clear. A full screen never exercises it
+and a two-line demo shows one jolt that reads as the scroll, which is how it
+shipped. `fit.ts` → `scrollStep()` owns the rule and decides on the SHAPE of the
+change — same length, everything moved up one — not on whether the last line's
+text differs, because a caption can repeat a line word for word and the rows
+still move. Fill, clear, trim and resize all reposition at rest.
+
 `prefers-reduced-motion: reduce` takes that same degraded path — same lines,
 same place, no movement. The query is Chrome 74 and vMix runs Chromium 51,
 where `matchMedia` exists but does not know the feature and reports
@@ -749,6 +763,47 @@ tasks (`register-startup-task.ps1`; the install steps, settings and log are in `
 None of the Windows half of this (the tasks, the restarts, a real vMix's answers) can be
 tested from here. `WINDOWS.md` holds the dry run that does.
 
+### Overlay profiles
+
+The overlay URL lives in a vMix preset on the mandir PC, and changing it costs a person at that
+PC re-saving the preset with a clear hall (ADR-0002). So every setting carried in that URL is a
+setting nobody can change from the desk. A profile moves them to the server:
+`/?overlay=1&profile=hall` names a set of settings kept in a file here, and the operator page
+can rewrite that file. `profile` is a new parameter, which the ADR allows; nothing in the
+existing vocabulary changes.
+
+- **Where they live.** Built-ins in the tracked `profiles.builtin.json` (`hall`, `fullscreen`);
+  saved ones one file each in `data/profiles/<name>.json` (gitignored, written atomically by
+  tmp file and `os.replace`). A saved profile with a built-in's name wins and reads as
+  `modified`; deleting it reverts to the built-in, which itself cannot be deleted. Both are
+  checked against one allowlist of `Settings` field names and ranges (`_PROFILE_FIELDS` in
+  `live_captions.py`); a bad built-in is logged and skipped, never fatal. API:
+  `GET/PUT/DELETE /api/profiles[/{name}]`.
+- **Precedence**, applied by the overlay (`resolveSettings` in `settings.ts`): defaults, then
+  the profile, then explicit URL parameters. So `&fs=80` still overrides a profile. 🔴 **A
+  profile page does not read the browser's stored settings at all**, and the overlay never
+  writes them. A profile is partial (`hall` names seven settings) and vMix's browser inputs
+  share one storage; layered over storage, `hall` inherited the area of whichever overlay last
+  wrote it, so loading `fullscreen` once left `hall` full-frame. That was found by loading
+  the two in one browser, after every test had passed — the missing-profile case had only
+  been asserted with nothing stored. A URL with no `profile=` reads storage exactly as before.
+- **Inlined, not fetched.** When `index.html` is served with `overlay=1&profile=`, the server
+  (`_spa_index_response`) writes `window.__CAPTION_PROFILE__ = {name, found, source,
+  settings}` into the page, ahead of every other script. The overlay has its settings at first
+  paint, with no second request to fail or to race the first render, which in vMix's Chromium
+  51 is the one that is composited. The JSON is escaped so nothing in a profile can close the
+  script tag. Without `profile=` the page is the file, byte for byte, as before.
+- **Next load only.** That page is served `Cache-Control: no-store`, so a profile re-saved at
+  the desk is what the next load of the overlay gets. A page already showing is not pushed the
+  change, on purpose: the hall's look does not change under the sabha mid-line because someone
+  pressed Save.
+- **A missing profile is a desk problem, not a hall one.** An unknown or malformed name serves
+  the page with `found: false`, and the overlay renders its defaults: a caption in the default
+  layout beats a blank or a warning on the hall screen. The server logs the name, the surface
+  sends `{name, found}` with its `/api/overlay-report`, and `/api/overlay-status` echoes it per
+  surface and adds a sentence to `profile_warnings` for every live surface on a missing
+  profile. A failure to read profiles at all is the same `found: false`, never a 500.
+
 ## File layout
 
 ```
@@ -770,6 +825,8 @@ register-startup-task.ps1  One-time: register the two Windows logon tasks, the s
 tools/vmix/overlay_gate.py  Follows vMix's overlay 2 button; navigates a blank overlay back
 overlay-gate.example.json   Tracked: every gate setting and its default
 overlay-gate.json     The hall's own gate settings (gitignored)
+profiles.builtin.json Tracked: the built-in caption profiles (hall, fullscreen)
+data/profiles/        Saved caption profiles, one JSON file each (gitignored)
 logs/                 Server log and overlay-gate.log, each rotated at midnight, 14 days kept (gitignored)
 WINDOWS.md            Windows sequence, vMix setup, boot behaviour, the dry run, and what is still unverified
 DESK-CHECKLIST.md     One page for the desk: what to open, what healthy looks like, what to do if blank

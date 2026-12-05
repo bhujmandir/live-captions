@@ -1,3 +1,29 @@
+# December 2026: caption profiles, and no jolt while the screen fills
+
+- **The screen fills without moving.** Until the caption area was full, every new line
+  dropped the lines already on screen by one row and slid them back: seven jolts on an
+  eight-line full screen, and one on the hall's two-line overlay on the second line after
+  every pause. A line now lands in the next empty row and nothing moves; the scroll starts
+  when a line leaves the top. Measured in a browser against the old build, where line 1
+  jumped down a row on every arrival; the new build has no downward movement at all.
+- **Caption profiles.** `?overlay=1&profile=hall` replaces a long URL. Built-ins `hall` and
+  `fullscreen` ship in `profiles.builtin.json`; the operator page saves, loads, deletes and
+  copies them (Settings → Caption profiles), into `data/profiles/`. The server writes the
+  profile into the page, so it applies at first paint. A re-saved profile reaches an overlay
+  on its next load, never mid-katha. An unknown name shows the default layout in the hall and
+  a warning at the desk (`profile_warnings` in `/api/overlay-status`). Any setting also given
+  in the URL still wins, and every existing long URL means what it did.
+- **A profile page ignores the browser's saved settings, and the overlay no longer saves
+  any.** Without this, overlays sharing a browser (vMix inputs do) inherited each other's
+  layout: `hall` came up full-frame after `fullscreen` had loaded once.
+- **The overlay gate accepts `profile=`** in `overlay_url`, and rejects a malformed name at
+  load. Its default URL is unchanged.
+
+Still open: none of this has run in vMix's Chromium 51. The `hall` built-in sets
+`blockEnabled: false` on the strength of the docs, which say the mandir URL carries
+`noblock=1`; the README's copy of that URL does not, so check the real preset before
+pointing it at `profile=hall`.
+
 # October 2026: what a full katha week changed
 
 This update comes from the Bolton 53rd Patotsav, a week of morning and evening katha

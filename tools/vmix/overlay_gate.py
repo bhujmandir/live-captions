@@ -59,6 +59,7 @@ import dataclasses
 import json
 import logging
 import logging.handlers
+import re
 import sys
 import time
 import urllib.error
@@ -116,12 +117,21 @@ class Settings:
 
 DEFAULTS = Settings()
 
-# The query names the overlay reads (web/src/settings.ts, OverlayView.tsx, main.tsx),
-# frozen by docs/adr/0002: the URL lives in a vMix preset, not in this repo.
+# The query names the overlay reads (web/src/settings.ts, OverlayView.tsx, main.tsx).
+# docs/adr/0002 freezes the names already deployed: the URL lives in a vMix preset,
+# not in this repo, so none of them is ever renamed. It allows NEW names, and
+# `profile` is one: `?overlay=1&profile=hall` names a caption profile kept on
+# the captions server (docs/how-it-works.md, "Overlay profiles").
 OVERLAY_URL_VOCABULARY = frozenset({
     "overlay", "lines", "area", "block", "noblock", "fs", "fw", "bg", "ff",
     "fit", "tbg", "panel", "ailabel", "dwell", "maxdwell", "clearafter", "scale",
+    "profile",
 })
+
+# A caption profile's name, as the captions server accepts it
+# (live_captions.PROFILE_NAME_RE). Kept in step by hand: the gate does not
+# import the server.
+PROFILE_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
 
 
 def _overlay_url_problem(url: str) -> str | None:
@@ -136,6 +146,13 @@ def _overlay_url_problem(url: str) -> str | None:
         # Without it the URL is the operator page, whose surface never reports
         # as the overlay: the gate would navigate to it for ever.
         return "it has no overlay=1, so it is not the overlay"
+    if "profile" in query:
+        # A name the server cannot hold would load the default layout on air,
+        # with nothing at the PC to say why. Caught here, at load, instead.
+        names = query["profile"]
+        if len(names) != 1 or not PROFILE_NAME_RE.match(names[0]):
+            return (f"profile={'&profile='.join(names)} is not a profile name "
+                    "(1-32 lowercase letters, digits or hyphens)")
     return None
 
 

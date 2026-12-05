@@ -393,6 +393,14 @@ with the captions server running (started by its logon task) and no katha on.
    http://127.0.0.1:8765/?overlay=1&lines=2&fs=64&fw=600&tbg=25&panel=1&ailabel=1
    ```
 
+   **The short form, recommended for a new preset:**
+   `http://127.0.0.1:8765/?overlay=1&profile=hall`. It names the `hall` profile kept on the
+   captions server instead of carrying each setting, so the look can be changed later from the
+   operator page without opening the preset again; a re-saved profile shows the next time the
+   page loads. If you use it, put the same URL in `overlay_url` in `overlay-gate.json`, so a
+   navigate from the gate lands on the same page. (Profiles are described in the README,
+   "Getting the captions on screen".)
+
    Set the size to 1920 × 1080 (or your production's size) and press OK.
    If vMix is on another PC, use the captions PC's address in place of `127.0.0.1`, and put
    the same address in `overlay_url` and `captions_server` in `overlay-gate.json` ("The overlay
@@ -606,6 +614,13 @@ Learned in the Bolton hall during the 53rd Patotsav. Each one cost air time.
   vMix loads whatever URL its preset was saved with, and a URL put in with a navigate command
   is not what the preset saves. Set it in the input's settings and save the preset
   ("Setting up vMix"); then check the look after loading a preset.
+- **The profile URL does not ship to the hall by itself.** `…/?overlay=1&profile=hall` is the
+  recommended form now, but the hall's preset holds the long URL above, and an update cannot
+  change that (ADR-0002). Switching is a person at the mandir PC, with a clear hall: open the
+  input's settings, paste the profile URL, save the preset, and set `overlay_url` in
+  `overlay-gate.json` to match. Compare it in preview with the old input first. The built-in
+  `hall` profile was written from the URL in this file, not read off the hall's preset, so
+  check the reserved block and the panel look the same before it goes on air.
 - **The "AI-generated subtitles" label is part of the overlay** (`ailabel=1`, on by default).
   It goes on and off air with the captions, so it doesn't need a separate vMix input.
 - **Forced flush at 4 s.** Long, unbroken speech made Saaras hold a line for 15 s or more.

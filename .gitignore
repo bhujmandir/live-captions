@@ -22,6 +22,11 @@ rules.json
 # The overlay gate's hall settings. overlay-gate.example.json is the tracked
 # list of keys and defaults; a hall's own copy is its own.
 overlay-gate.json
+# Saved caption profiles, one file each under data/profiles/, written from the
+# operator page. A hall's own look, like overlay-gate.json: an update must not
+# overwrite it. The built-ins it can override are the tracked
+# profiles.builtin.json; deleting a saved one reverts to the built-in.
+/data/
 # glossary.json is TRACKED again as of 2026-09-01. It was ignored while this
 # project's repo was public, because the file names the event. The development
 # repo went private that day, which removed the reason there; the mandir repo

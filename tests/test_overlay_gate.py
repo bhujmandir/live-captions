@@ -621,6 +621,15 @@ class TestTheHallSettingsFile:
         # the overlay: the gate would navigate to it for ever.
         ("http://127.0.0.1:8765/?lines=2&tbg=25", "overlay=1"),
         ("http://127.0.0.1:8765/?overlay=0&lines=2", "overlay=1"),
+        # A profile name the server cannot hold would load the default layout
+        # on air. Caught at load, like an unknown name.
+        ("http://127.0.0.1:8765/?overlay=1&profile=Hall", "profile=Hall"),
+        ("http://127.0.0.1:8765/?overlay=1&profile=", "profile="),
+        ("http://127.0.0.1:8765/?overlay=1&profile=hall_2", "profile=hall_2"),
+        ("http://127.0.0.1:8765/?overlay=1&profile=-hall", "profile=-hall"),
+        ("http://127.0.0.1:8765/?overlay=1&profile=" + "a" * 33, "profile="),
+        ("http://127.0.0.1:8765/?overlay=1&profile=hall&profile=fullscreen",
+         "profile=hall&profile=fullscreen"),
     ])
     def test_an_overlay_url_outside_the_frozen_vocabulary_falls_back_to_the_default(
             self, tmp_path, url, why):
@@ -628,6 +637,51 @@ class TestTheHallSettingsFile:
 
         assert settings.overlay_url == overlay_gate.DEFAULTS.overlay_url
         assert "overlay_url" in log and why in log
+
+    @pytest.mark.parametrize("url", [
+        "http://127.0.0.1:8765/?overlay=1&profile=hall",
+        "http://127.0.0.1:8765/?overlay=1&profile=fullscreen&fs=80",
+        "http://127.0.0.1:8765/?overlay=1&profile=side-2",
+    ])
+    def test_a_profile_url_is_kept_and_is_what_the_navigate_carries(self, tmp_path, url):
+        # docs/adr/0002 freezes the names already deployed and allows new
+        # ones; `profile` is new. The default stays the long URL: moving the
+        # hall to a profile is a person re-saving the preset, not a default.
+        settings, log = self.load(tmp_path, json.dumps({"overlay_url": url}))
+        assert settings.overlay_url == url
+        assert "overlay_url" not in log
+        assert "profile" not in overlay_gate.DEFAULTS.overlay_url
+
+        rig = Rig(settings)
+        rig.vmix.xml = ON
+        for _ in range(16):
+            rig.step()
+        assert [n["Value"] for n in rig.vmix.navigates] == [url]
+
+    def test_a_profile_url_whose_page_reports_is_never_navigated_again(self, tmp_path):
+        # The gate never compares URLs: it navigates only while no overlay
+        # surface reports. The server inlines the profile into the page and
+        # leaves the URL alone, and an unknown profile still serves a page
+        # that reports (in the default layout), so neither can loop.
+        url = "http://127.0.0.1:8765/?overlay=1&profile=hal"
+        settings, _ = self.load(tmp_path, json.dumps({"overlay_url": url}))
+        rig = Rig(settings)
+        rig.vmix.xml = ON
+        for _ in range(16):
+            rig.step()
+        assert len(rig.vmix.navigates) == 1
+
+        reporting = surface("overlay-k3x9qa")
+        reporting["profile"] = {"name": "hal", "found": False}
+        rig.server.surfaces = [reporting]
+        for _ in range(600):
+            rig.step()
+        assert len(rig.vmix.navigates) == 1
+
+    def test_the_profile_name_rule_is_the_servers(self):
+        import live_captions
+        assert (overlay_gate.PROFILE_NAME_RE.pattern
+                == live_captions.PROFILE_NAME_RE.pattern)
 
     def test_the_vocabulary_is_the_one_the_overlay_page_reads(self):
         # docs/adr/0002: the names in the URL are frozen. The gate checks a

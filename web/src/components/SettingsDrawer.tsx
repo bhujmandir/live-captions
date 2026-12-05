@@ -6,6 +6,7 @@ import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
 import { Badge } from "@/components/ui/badge";
 import { buildOverlayUrl } from "@/settings";
+import { ProfilesSection } from "@/components/ProfilesSection";
 import { Copy, Check, X, Wand2, Mic2 } from "lucide-react";
 import { cn } from "@/lib/utils";
 
@@ -14,7 +15,8 @@ import { cn } from "@/lib/utils";
 // is reserved for the less-frequently-tweaked knobs:
 //   • Sarvam — STT model + VAD knobs (sent as `sarvam_cfg` on /api/start)
 //   • Audio gate — local silence pre-filter (sent as `gate_cfg` on /api/start)
-// Plus a "Copy overlay URL" action that mints the PP Web Object URL.
+// Plus a "Copy overlay URL" action that mints the PP Web Object URL, and
+// caption profiles (ProfilesSection) — the short `?profile=` form of that URL.
 
 export function SettingsDrawer() {
   const open    = useStore((s) => s.settingsOpen);
@@ -56,6 +58,8 @@ export function SettingsDrawer() {
           </p>
           <SarvamSection />
           <GateSection />
+          {/* Polls the server only while the drawer is open. */}
+          <ProfilesSection active={open} />
         </div>
 
         <footer className="border-t border-border p-3 space-y-2">

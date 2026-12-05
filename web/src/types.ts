@@ -166,3 +166,29 @@ export type WsMsg =
   | { type: "log_snapshot"; logs: LogRow[] }
   | { type: "log";          record: LogRow }
   ;
+
+// One caption profile as GET /api/profiles returns it. `source` says where
+// the settings came from: shipped with the server (`builtin`), saved by an
+// operator (`saved`), or a saved copy shadowing a built-in of the same name
+// (`modified` — deleting it reverts to the built-in rather than removing it).
+export type ProfileEntry = {
+  name:     string;
+  source:   "builtin" | "saved" | "modified";
+  settings: Record<string, unknown>;
+  saved_at: string | null;
+};
+
+export type ProfileDeleteResult = { deleted: string; reverted_to_builtin: boolean };
+
+// The slice of GET /api/overlay-status the operator UI reads. The endpoint
+// returns much more; only what is typed here is relied on, and all of it is
+// optional because a status endpoint that answers at all is already a win.
+export type OverlayStatusSurface = {
+  surface:  string;
+  stale?:   boolean;
+  profile?: { name: string; found: boolean } | null;
+};
+export type OverlayStatus = {
+  surfaces?:         OverlayStatusSurface[];
+  profile_warnings?: string[];
+};

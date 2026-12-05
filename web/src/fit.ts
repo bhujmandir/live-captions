@@ -334,3 +334,57 @@ export function columnRows(
 
   return { rows, firstUnseen, buildingRow: rows.length - 1 };
 }
+
+/** Whether a change of the visible lines slides the column, and what left. */
+export type ScrollStep = {
+  /** True only when a line has gone off the TOP: the one case that slides. */
+  entered: boolean;
+  /** The line that went off the top, held for one slide; "" otherwise. */
+  departed: string;
+};
+
+/**
+ * Decide whether going from `prev` to `next` visible lines is a scroll.
+ *
+ * 🔴 It is a scroll ONLY when a line has left the top — the screen was full,
+ * the oldest line went, and everything else moved up one. That is the one
+ * change in which the lines already on screen change ROW, so it is the only
+ * one the column may animate.
+ *
+ * A line landing in an empty row while the screen fills moves nothing: every
+ * line already up stays in its row. It used to count as a scroll too ("the
+ * last line changed"), which snapped the column to its start position with
+ * nothing in the departed slot — so every line on screen dropped one row and
+ * slid back up to where it already was. Once per line until the screen filled,
+ * on every surface, and after every silence clear. A full screen never shows
+ * it, which is why a two-line demo did not.
+ *
+ * Decided on the SHAPE of the change, not on whether the last line's text
+ * differs: a caption can repeat a line word for word, and a push of a repeat
+ * onto a full screen still moves every row. The one shape that cannot be told
+ * apart — every line identical before and after — is answered "no slide",
+ * which is the resting position and looks the same.
+ *
+ * Everything else repositions without moving: the first line, a fill, a clear,
+ * a trim when the box shrinks, a grow that changes nothing, and two pushes
+ * seen as one change (the heartbeat is 250ms, so that should not happen, and
+ * if it does an instant jump beats sliding with the wrong line leaving).
+ */
+export function scrollStep(prev: readonly string[], next: readonly string[]): ScrollStep {
+  const still: ScrollStep = { entered: false, departed: "" };
+  // A fill grows the list and a trim or a clear shrinks it. Only a push onto
+  // a full screen keeps the length — the line in and the line out.
+  if (next.length === 0 || next.length !== prev.length) return still;
+
+  let unchanged = true;
+  for (let i = 0; i < next.length; i++) {
+    if (next[i] !== prev[i]) { unchanged = false; break; }
+  }
+  if (unchanged) return still;
+
+  // Everything that stayed moved up exactly one row.
+  for (let i = 0; i < next.length - 1; i++) {
+    if (next[i] !== prev[i + 1]) return still;
+  }
+  return { entered: true, departed: prev[0] };
+}

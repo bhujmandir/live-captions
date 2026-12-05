@@ -1,12 +1,14 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useStore } from "@/store";
 import { OfflineNotice } from "@/components/OfflineNotice";
-import { isOverlay } from "@/settings";
+import { isOverlay, overlayProfile } from "@/settings";
 import {
   fontStackFor, textPanelCss, panelHeight, panelRadius,
   PANEL_PADDING_X, PANEL_PADDING_Y,
 } from "@/settings";
-import { renderedLines, LINE_HEIGHT, estimateCharsPerLine, scrollColumn, columnRows } from "@/fit";
+import {
+  renderedLines, LINE_HEIGHT, estimateCharsPerLine, scrollColumn, columnRows, scrollStep,
+} from "@/fit";
 
 // Renders the rolling caption scroll: whole lines entering at the bottom, the
 // oldest falling off the top, and the line before last still in front of the
@@ -156,6 +158,10 @@ export function CaptionRenderer({ stageScale, desk = false }: Props) {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           surface,
+          // Which caption profile this surface loaded, and whether the server
+          // had it — so a vMix input pointing at a missing profile is named
+          // at the desk, not discovered on the wall.
+          profile: overlayProfile,
           // The snapshot: the exact lines the sabha is reading right now.
           onScreen: st.visibleLines.join(" "),
           onScreenLines: st.visibleLines,
@@ -286,19 +292,11 @@ export function CaptionRenderer({ stageScale, desk = false }: Props) {
     { lines: visibleLines, departed: "", entered: false },
   );
   if (scroll.lines !== visibleLines) {
-    const prev = scroll.lines;
-    // Only a line ENTERING at the bottom scrolls. A trim, a clear, or a resize
-    // repositions without pretending it was speech.
-    const entered =
-      visibleLines.length > 0 &&
-      prev.length > 0 &&
-      visibleLines[visibleLines.length - 1] !== prev[prev.length - 1];
-    setScroll({
-      lines: visibleLines,
-      // What fell off the top, if the screen was already full.
-      departed: entered && prev.length >= visibleLines.length ? prev[0] : "",
-      entered,
-    });
+    // Only a line LEAVING the top slides the column. A line landing in an
+    // empty row while the screen fills moves nothing, and a trim, a clear or a
+    // resize repositions without pretending it was speech. The rule is in
+    // `fit.ts` → `scrollStep()`, under test.
+    setScroll({ lines: visibleLines, ...scrollStep(scroll.lines, visibleLines) });
   }
 
   const lineBox = settings.fontSize * LINE_HEIGHT;
@@ -307,11 +305,16 @@ export function CaptionRenderer({ stageScale, desk = false }: Props) {
   //
   // The column holds one extra line at the top — the one that has just left —
   // and rests translated up by exactly one line box, so that extra line sits
-  // above the clip and is not seen. When a new line arrives we put the column
-  // back to 0 with NO transition (the departed line is now visible, everything
-  // else is one slot lower, the new line is below the fold), force layout, then
-  // animate back to the resting position. The old line rises out of the box and
-  // the new one rises into it, together, in one movement.
+  // above the clip and is not seen. When a line leaves the top we put the
+  // column back to 0 with NO transition (the departed line is now visible,
+  // everything else is one slot lower, the new line is below the fold), force
+  // layout, then animate back to the resting position. The old line rises out
+  // of the box and the new one rises into it, together, in one movement.
+  //
+  // While the screen is still filling nothing slides: the new line lands in
+  // the next empty row and the column stays at rest. Snapping to 0 there,
+  // with an empty departed slot, drops every line on screen by a row and
+  // slides it back to where it already was — see `scrollStep()`.
   //
   // 🔴 The RESTING position is correct with no transition at all. Chromium 51
   // in vMix supports `transform` and `transition` unprefixed, but if either is

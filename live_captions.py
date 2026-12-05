@@ -5102,12 +5102,23 @@ async def handle_overlay_report(request: web.Request):
     if not isinstance(on_screen_lines, list):
         on_screen_lines = []
 
+    # Which caption profile the surface's URL named, and whether the page it
+    # was served had it. Anything not of that shape is dropped to None rather
+    # than refused — see the docstring.
+    profile = body.get("profile")
+    if isinstance(profile, dict) and isinstance(profile.get("found"), bool):
+        profile = {"name": str(profile.get("name") or "")[:64],
+                   "found": profile["found"]}
+    else:
+        profile = None
+
     _overlay_reports[surface] = {
         "at":              time.time(),
         "state":           body.get("state") or {},
         "on_screen":       str(body.get("onScreen") or "")[:400],
         "on_screen_lines": [str(x)[:200] for x in on_screen_lines[:8]],
         "shown":           [str(x)[:200] for x in shown[-12:]],
+        "profile":         profile,
     }
     return web.json_response({"ok": True})
 
@@ -5320,11 +5331,22 @@ async def handle_overlay_status(request: web.Request):
                 "on_screen_lines": r.get("on_screen_lines", []),
                 "shown":     r.get("shown", []),
                 **(surface_state if isinstance(surface_state, dict) else {}),
+                # After the spread, so a `profile` inside the surface's own
+                # state cannot replace the checked one.
+                "profile":   r.get("profile"),
             })
         except Exception as e:
             # One malformed report must not cost the reader the whole board,
             # least of all the capture verdict above it.
             surfaces.append({"surface": name, "error": f"{type(e).__name__}: {e}"})
+
+    try:
+        profile_warnings = _describe_profile_warnings(surfaces)
+    except Exception as e:
+        log.error(f"/api/overlay-status: building profile_warnings raised {e!r}",
+                  exc_info=True)
+        profile_warnings = [f"could not check the surfaces' profiles: "
+                            f"{type(e).__name__}: {e}"]
 
     return web.json_response({
         "verdict":  verdict,
@@ -5332,7 +5354,418 @@ async def handle_overlay_status(request: web.Request):
         "at":       round(now, 1),
         "capture":  capture,
         "surfaces": surfaces,
+        "profile_warnings": profile_warnings,
     })
+
+
+def _describe_profile_warnings(surfaces: list[dict]) -> list[str]:
+    """One plain sentence per live surface that asked for a profile that
+    does not exist.
+
+    The overlay never says so on the hall screen — it renders the defaults
+    instead, because a wrong-looking caption beats a blank or a warning in
+    front of the sabha. That makes this board the only place the fault is
+    visible at all, so it is said here in words, not left as a `found: false`
+    for somebody to spot. A stale surface is left out: it is not showing
+    anything any more, and a warning about it would be noise.
+    """
+    out = []
+    for s in surfaces:
+        p = s.get("profile")
+        if not isinstance(p, dict) or p.get("found") is not False or s.get("stale"):
+            continue
+        out.append(f"{s.get('surface')} asked for profile '{p.get('name')}', "
+                   "which does not exist — it is showing the default layout.")
+    return out
+
+
+# ── Caption profiles ─────────────────────────────────────────────────────
+#
+# A profile is a named set of overlay settings that the overlay URL can name
+# (`/?overlay=1&profile=hall`) in place of carrying every setting itself.
+#
+# 🔴 Why this exists: the overlay URL lives in a vMix preset on the mandir PC
+# (docs/adr/0002), and changing it means a person at that PC re-saving the
+# preset with a clear hall. A profile moves the settings to this server, so
+# the look can change from the operator page without anyone touching vMix.
+# `profile` is a NEW query parameter, which the ADR allows; nothing in the
+# existing vocabulary changes, and `&fs=80` etc. still win over a profile.
+#
+# Built-ins ship in the tracked `profiles.builtin.json`. Saved profiles are
+# one file each under `data/profiles/` (gitignored — a hall's own). A saved
+# profile with a built-in's name wins ("modified"); deleting it reverts.
+#
+# The server INLINES the profile into the page it serves, so the overlay has
+# it at first paint without a second request (see `_spa_index_response`).
+# It takes effect on the next page load only — there is no live push.
+
+PROFILES_BUILTIN_PATH = Path(__file__).parent / "profiles.builtin.json"
+PROFILES_DIR          = Path(__file__).parent / "data" / "profiles"
+
+PROFILE_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
+
+# The allowlist: every key a profile may carry, as (kind, min, max). These are
+# the overlay's own Settings field names (web/src/settings.ts), and the ranges
+# are the ones the overlay clamps its URL parameters to. Anything else is
+# refused, so a profile can never carry something the overlay does not read.
+# A "size" is a number above zero: a zero-width caption area is a blank bar in
+# the hall, so the overlay ignores one (applyProfile in web/src/settings.ts),
+# and a profile it would quietly ignore must not be saved in the first place.
+_PROFILE_FIELDS: dict[str, tuple[str, float | None, float | None]] = {
+    "lines":              ("int",    1,    10),
+    "areaX":              ("number", None, None),
+    "areaY":              ("number", None, None),
+    "areaW":              ("size",   None, None),
+    "areaH":              ("size",   None, None),
+    "blockEnabled":       ("bool",   None, None),
+    "blockX":             ("number", None, None),
+    "blockY":             ("number", None, None),
+    "blockW":             ("size",   None, None),
+    "blockH":             ("size",   None, None),
+    "fontSize":           ("int",    8,    200),
+    "fontWeight":         ("int",    100,  900),
+    "fontFamily":         ("str",    None, 64),
+    "bg":                 ("str",    None, 64),
+    "overlayFitWidth":    ("bool",   None, None),
+    "textBgOpacity":      ("number", 0,    1),
+    "panelFixed":         ("bool",   None, None),
+    "aiLabel":            ("bool",   None, None),
+    "lineMinDwellSec":    ("number", 0.25, 10),
+    "captionMaxDwellSec": ("number", 1,    120),
+}
+
+
+class ProfileError(ValueError):
+    """A profile name or settings object that cannot be accepted. The message
+    names the key, because "invalid profile" tells the operator nothing."""
+
+
+def _check_profile_name(name) -> str:
+    if not isinstance(name, str) or not PROFILE_NAME_RE.match(name):
+        raise ProfileError(
+            f"profile name {name!r} is not allowed: use 1–32 lowercase letters, "
+            "digits or hyphens, starting with a letter or digit")
+    return name
+
+
+def _validate_profile_settings(settings) -> dict:
+    """`settings` checked against the allowlist, or ProfileError naming the
+    first key that is wrong. Returns a clean copy (integral floats for int
+    fields become ints — JSON has one kind of number)."""
+    if not isinstance(settings, dict):
+        raise ProfileError("settings must be a JSON object")
+    out = {}
+    for key, value in settings.items():
+        spec = _PROFILE_FIELDS.get(key)
+        if spec is None:
+            raise ProfileError(f"'{key}' is not a profile setting")
+        kind, lo, hi = spec
+        if kind == "bool":
+            # True is an int in Python and 1 is truthy in JS: neither is a bool.
+            if type(value) is not bool:
+                raise ProfileError(f"'{key}' must be true or false, not {value!r}")
+        elif kind == "str":
+            if not isinstance(value, str):
+                raise ProfileError(f"'{key}' must be a string")
+            if len(value) > hi:
+                raise ProfileError(f"'{key}' must be at most {int(hi)} characters")
+            if any(ord(c) < 0x20 or ord(c) == 0x7f for c in value):
+                raise ProfileError(f"'{key}' must not contain control characters")
+        else:
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise ProfileError(f"'{key}' must be a number, not {value!r}")
+            if value != value or value in (float("inf"), float("-inf")):
+                raise ProfileError(f"'{key}' must be a finite number")
+            if kind == "size" and value <= 0:
+                raise ProfileError(f"'{key}' must be more than 0, not {value!r}")
+            if kind == "int":
+                if not float(value).is_integer():
+                    raise ProfileError(f"'{key}' must be a whole number, not {value!r}")
+                value = int(value)
+            if (lo is not None and value < lo) or (hi is not None and value > hi):
+                raise ProfileError(f"'{key}' must be between {lo:g} and {hi:g}, "
+                                   f"not {value!r}")
+        out[key] = value
+    return out
+
+
+# Built-ins are re-read when the file changes, and only then: a bad entry is
+# logged once per edit rather than on every page load.
+_builtin_profiles_cache: tuple[tuple, dict[str, dict]] | None = None
+
+
+def _load_builtin_profiles() -> dict[str, dict]:
+    """The built-in profiles, name → validated settings.
+
+    Never raises. A missing or unparseable file means no built-ins, and a bad
+    entry is skipped — either is logged, and neither may take the server or
+    the overlay down: the overlay falls back to its defaults.
+    """
+    global _builtin_profiles_cache
+    path = PROFILES_BUILTIN_PATH
+    try:
+        st = path.stat()
+        key = (str(path), st.st_mtime_ns, st.st_size)
+    except OSError:
+        key = (str(path), None, None)
+    if _builtin_profiles_cache is not None and _builtin_profiles_cache[0] == key:
+        return _builtin_profiles_cache[1]
+
+    out: dict[str, dict] = {}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        log.warning(f"profiles: no built-in profiles file at {path}")
+        raw = {}
+    except (OSError, ValueError) as e:
+        log.error(f"profiles: could not read built-in profiles {path} "
+                  f"({type(e).__name__}: {e}) — no built-ins this run")
+        raw = {}
+    if not isinstance(raw, dict):
+        log.error(f"profiles: {path} is not a JSON object — no built-ins this run")
+        raw = {}
+    for name, settings in raw.items():
+        try:
+            _check_profile_name(name)
+            out[name] = _validate_profile_settings(settings)
+        except ProfileError as e:
+            log.error(f"profiles: built-in profile {name!r} in {path} skipped: {e}")
+    _builtin_profiles_cache = (key, out)
+    return out
+
+
+def _profile_path(name: str) -> Path:
+    return PROFILES_DIR / f"{name}.json"
+
+
+def _read_saved_profile(name: str) -> dict | None:
+    """{"settings", "saved_at"} for a saved profile, or None if there is no
+    usable one. A file that exists but does not validate is logged and treated
+    as absent, so a built-in of the same name shows through instead."""
+    path = _profile_path(name)
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as e:
+        log.error(f"profiles: saved profile {path} unreadable "
+                  f"({type(e).__name__}: {e}) — ignored")
+        return None
+    try:
+        if not isinstance(raw, dict):
+            raise ProfileError("file is not a JSON object")
+        settings = _validate_profile_settings(raw.get("settings"))
+    except ProfileError as e:
+        log.error(f"profiles: saved profile {path} ignored: {e}")
+        return None
+    saved_at = raw.get("saved_at")
+    return {"settings": settings,
+            "saved_at": saved_at if isinstance(saved_at, str) else None}
+
+
+def _saved_profile_names() -> list[str]:
+    try:
+        return sorted(p.stem for p in PROFILES_DIR.glob("*.json")
+                      if p.is_file() and PROFILE_NAME_RE.match(p.stem))
+    except OSError:
+        return []
+
+
+def _profile_entry(name: str, builtins: dict[str, dict] | None = None) -> dict | None:
+    """The effective profile called `name`, or None. A saved profile beats a
+    built-in of the same name; that is what "modified" means."""
+    if builtins is None:
+        builtins = _load_builtin_profiles()
+    saved = _read_saved_profile(name)
+    if saved is not None:
+        return {"name": name,
+                "source": "modified" if name in builtins else "saved",
+                "settings": saved["settings"],
+                "saved_at": saved["saved_at"]}
+    if name in builtins:
+        return {"name": name, "source": "builtin",
+                "settings": dict(builtins[name]), "saved_at": None}
+    return None
+
+
+def _list_profiles() -> list[dict]:
+    builtins = _load_builtin_profiles()
+    names = sorted(set(builtins) | set(_saved_profile_names()))
+    return [e for e in (_profile_entry(n, builtins) for n in names) if e is not None]
+
+
+def _save_profile(name: str, settings: dict) -> dict:
+    """Write a saved profile atomically: a crash mid-write leaves either the
+    old file or the new one, never half of one (which would read as absent
+    and quietly revert the hall to the built-in)."""
+    PROFILES_DIR.mkdir(parents=True, exist_ok=True)
+    stamp = _dt.datetime.now(_dt.timezone.utc).isoformat(timespec="seconds")
+    body = json.dumps({"settings": settings, "saved_at": stamp}, indent=2,
+                      sort_keys=True)
+    fd, tmp = tempfile.mkstemp(dir=PROFILES_DIR, prefix=f".{name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(body)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, _profile_path(name))
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
+    log.info(f"profiles: saved {name!r} to {_profile_path(name)}")
+    return _profile_entry(name)
+
+
+def _profile_name_or_400(request: web.Request) -> str:
+    name = request.match_info.get("name", "")
+    try:
+        return _check_profile_name(name)
+    except ProfileError as e:
+        raise web.HTTPBadRequest(text=json.dumps({"error": str(e)}),
+                                 content_type="application/json")
+
+
+async def handle_profiles_list(request: web.Request):
+    """GET /api/profiles — every profile, built-in and saved, by name."""
+    return web.json_response({"profiles": _list_profiles()})
+
+
+async def handle_profile_get(request: web.Request):
+    """GET /api/profiles/{name} — one profile, or 404."""
+    name = _profile_name_or_400(request)
+    entry = _profile_entry(name)
+    if entry is None:
+        return web.json_response({"error": f"no profile called '{name}'"}, status=404)
+    return web.json_response(entry)
+
+
+async def handle_profile_put(request: web.Request):
+    """PUT /api/profiles/{name} — save a profile. Body: {"settings": {...}}.
+
+    Every key is checked; the first bad one is named in the 400. Saving over a
+    built-in's name makes a "modified" profile, which DELETE reverts.
+    """
+    name = _profile_name_or_400(request)
+    try:
+        body = await request.json()
+    except Exception:
+        return web.json_response({"error": "body is not JSON"}, status=400)
+    if not isinstance(body, dict) or "settings" not in body:
+        return web.json_response({"error": "body must be {\"settings\": {...}}"},
+                                 status=400)
+    try:
+        settings = _validate_profile_settings(body["settings"])
+    except ProfileError as e:
+        return web.json_response({"error": str(e)}, status=400)
+    try:
+        entry = _save_profile(name, settings)
+    except OSError as e:
+        log.error(f"profiles: could not save {name!r}: {e!r}")
+        return web.json_response({"error": f"could not save: {e}"}, status=500)
+    return web.json_response(entry)
+
+
+async def handle_profile_delete(request: web.Request):
+    """DELETE /api/profiles/{name} — remove a saved profile.
+
+    A built-in of the same name shows through again ("reverted_to_builtin").
+    A built-in on its own cannot be deleted: 409, because it is in the repo,
+    not on this PC, and would only come back on the next update.
+    """
+    name = _profile_name_or_400(request)
+    is_builtin = name in _load_builtin_profiles()
+    path = _profile_path(name)
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        if is_builtin:
+            return web.json_response(
+                {"error": f"'{name}' is a built-in profile and cannot be deleted"},
+                status=409)
+        return web.json_response({"error": f"no profile called '{name}'"}, status=404)
+    except OSError as e:
+        log.error(f"profiles: could not delete {path}: {e!r}")
+        return web.json_response({"error": f"could not delete: {e}"}, status=500)
+    log.info(f"profiles: deleted saved {name!r}"
+             + (" — the built-in shows through again" if is_builtin else ""))
+    return web.json_response({"deleted": name, "reverted_to_builtin": is_builtin})
+
+
+def _caption_profile_payload(raw_name: str) -> dict:
+    """What the overlay is told about the profile its URL names.
+
+    Never raises: any failure is `found: false`, which the overlay renders as
+    its defaults. The hall must never see a blank, a 500, or a warning — the
+    desk is told instead, here in the log and on /api/overlay-status.
+    """
+    try:
+        name = _check_profile_name(raw_name)
+        entry = _profile_entry(name)
+    except ProfileError:
+        log.warning(f"overlay asked for profile {raw_name[:64]!r}, which is not a "
+                    "valid profile name — serving the default layout")
+        return {"name": raw_name[:64], "found": False, "source": None, "settings": None}
+    except Exception as e:
+        log.error(f"overlay asked for profile {raw_name[:64]!r} and reading it "
+                  f"raised {e!r} — serving the default layout", exc_info=True)
+        return {"name": raw_name[:64], "found": False, "source": None, "settings": None}
+    if entry is None:
+        log.warning(f"overlay asked for profile {name!r}, which does not exist — "
+                    "serving the default layout")
+        return {"name": name, "found": False, "source": None, "settings": None}
+    return {"name": name, "found": True, "source": entry["source"],
+            "settings": entry["settings"]}
+
+
+_HEAD_OPEN_RE   = re.compile(r"<head\b[^>]*>", re.IGNORECASE)
+_SCRIPT_OPEN_RE = re.compile(r"<script\b", re.IGNORECASE)
+
+
+def _inline_caption_profile(html: str, payload: dict) -> str:
+    """`html` with `window.__CAPTION_PROFILE__` set before any other script.
+
+    The JSON is escaped so nothing in a profile can close the script tag or
+    open a comment: every `<`, `>` and `&` becomes a \\u escape, and
+    ensure_ascii takes care of U+2028/2029, which ES5 (Chromium 51) does not
+    allow raw in a string literal.
+    """
+    blob = (json.dumps(payload, ensure_ascii=True, separators=(",", ":"))
+            .replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026"))
+    tag = f"<script>window.__CAPTION_PROFILE__={blob};</script>"
+    m = _HEAD_OPEN_RE.search(html)
+    if m:
+        return html[:m.end()] + tag + html[m.end():]
+    m = _SCRIPT_OPEN_RE.search(html)
+    if m:
+        return html[:m.start()] + tag + html[m.start():]
+    return tag + html
+
+
+async def _spa_index_response(request: web.Request, index_path: Path):
+    """The SPA shell, with the named caption profile inlined when the overlay
+    asks for one.
+
+    Without `profile=` (or without `overlay=1`) this is exactly the file, as
+    it always was. With it, the page is built per request and marked
+    no-store, so a profile re-saved at the desk is picked up on the next
+    load rather than on whenever vMix's browser decides its cache is stale.
+    """
+    q = request.query
+    if q.get("overlay") != "1" or "profile" not in q:
+        return web.FileResponse(index_path)
+    payload = _caption_profile_payload(q.get("profile", ""))
+    try:
+        html = index_path.read_text(encoding="utf-8")
+        html = _inline_caption_profile(html, payload)
+    except Exception as e:
+        # Serving the page without its profile still puts captions on the
+        # hall screen, in the default layout. Failing here would put nothing.
+        log.error(f"overlay page: could not inline profile into {index_path}: "
+                  f"{e!r} — serving it unmodified", exc_info=True)
+        return web.FileResponse(index_path)
+    return web.Response(text=html, content_type="text/html", charset="utf-8",
+                        headers={"Cache-Control": "no-store"})
 
 
 async def handle_test_render(request: web.Request):
@@ -5422,6 +5855,64 @@ async def handle_shutdown(request: web.Request) -> web.Response:
     # then report a failure for a shutdown that worked perfectly.
     asyncio.get_running_loop().call_later(0.25, ev.set)
     return web.json_response({"ok": True, "stopping": True})
+
+
+def _register_spa_routes(app: web.Application, web_dist: Path) -> None:
+    """Mount the React UI at /. Registered LAST by main(), so the catch-all
+    `/{tail:.*}` does not shadow /api/*, /ws or /results. A module-level
+    function, not inline in main(), so tests can mount the real routes
+    over a dist directory of their own."""
+    if web_dist.exists():
+        # Both go through _spa_index_response for index.html, which inlines
+        # a caption profile when the overlay URL names one (`profile=`).
+        async def _spa_root(request: web.Request):
+            return await _spa_index_response(request, web_dist / "index.html")
+        async def _spa_fallback(request: web.Request):
+            # Serve a hashed asset if it exists in dist, otherwise fall
+            # back to index.html so client-side routes work. Unknown
+            # /api/* and /ws/* paths must 404 instead of returning the
+            # SPA shell — otherwise typo'd endpoints look like 200 OK to
+            # API consumers (and the React fetch parser chokes on HTML).
+            rel = request.match_info.get("tail", "")
+            if rel == "api" or rel.startswith("api/") \
+                    or rel == "ws" or rel.startswith("ws/"):
+                raise web.HTTPNotFound()
+            candidate = web_dist / rel
+            if candidate.is_file() and rel != "index.html":
+                return web.FileResponse(candidate)
+            return await _spa_index_response(request, web_dist / "index.html")
+        app.router.add_get("/",            _spa_root)
+        app.router.add_get("/{tail:.*}",   _spa_fallback)
+        log.info(f"React UI: serving {web_dist} at /")
+    else:
+        async def _spa_missing(request: web.Request):
+            # The overlay must NEVER be told about this in ink. An unstyled
+            # HTML page renders on Chromium's default WHITE background, so
+            # vMix would composite a full-screen white panel -- with a shell
+            # command printed on it -- over the programme feed, in front of
+            # the hall. That is the same fault as the operator boot gate
+            # bleeding onto the overlay, one layer further down, and it sits
+            # on exactly the path that is most likely to hit it: a build
+            # writing dist/ underneath a live browser input.
+            #
+            # For the overlay the honest failure is an empty transparent
+            # stage. The operator still gets the instruction.
+            if request.query.get("overlay") == "1":
+                return web.Response(
+                    status=200, content_type="text/html",
+                    text="<!doctype html><html><head><meta charset='utf-8'>"
+                         "<style>html,body{background:transparent;margin:0}</style>"
+                         "</head><body></body></html>"
+                )
+            return web.Response(
+                status=503, content_type="text/html",
+                text="<h1>UI not built yet</h1><p>Run "
+                     "<code>cd web &amp;&amp; pnpm install &amp;&amp; pnpm build</code> "
+                     "and reload.</p>"
+            )
+        app.router.add_get("/",          _spa_missing)
+        app.router.add_get("/{tail:.*}", _spa_missing)
+        log.info(f"React UI: dist not built — / returns a placeholder")
 
 
 async def main(args):
@@ -5536,6 +6027,10 @@ async def main(args):
     app.router.add_post("/api/shutdown",              handle_shutdown)
     app.router.add_post("/api/overlay-report",         handle_overlay_report)
     app.router.add_get("/api/overlay-status",          handle_overlay_status)
+    app.router.add_get("/api/profiles",                handle_profiles_list)
+    app.router.add_get("/api/profiles/{name}",         handle_profile_get)
+    app.router.add_put("/api/profiles/{name}",         handle_profile_put)
+    app.router.add_delete("/api/profiles/{name}",      handle_profile_delete)
     app.router.add_post("/api/upload-audio",           handle_upload_audio)
     app.router.add_get("/api/sessions",                handle_sessions_list)
     app.router.add_get("/api/sessions/{sid}",          handle_session_get)
@@ -5551,56 +6046,7 @@ async def main(args):
     # Static dist is built by `cd web && pnpm build`. Routes are
     # registered LAST so the catch-all `/{tail:.*}` doesn't shadow
     # /api/*, /ws, or /results above.
-    web_dist = Path(__file__).parent / "web" / "dist"
-    if web_dist.exists():
-        async def _spa_root(request: web.Request):
-            return web.FileResponse(web_dist / "index.html")
-        async def _spa_fallback(request: web.Request):
-            # Serve a hashed asset if it exists in dist, otherwise fall
-            # back to index.html so client-side routes work. Unknown
-            # /api/* and /ws/* paths must 404 instead of returning the
-            # SPA shell — otherwise typo'd endpoints look like 200 OK to
-            # API consumers (and the React fetch parser chokes on HTML).
-            rel = request.match_info.get("tail", "")
-            if rel == "api" or rel.startswith("api/") \
-                    or rel == "ws" or rel.startswith("ws/"):
-                raise web.HTTPNotFound()
-            candidate = web_dist / rel
-            if candidate.is_file():
-                return web.FileResponse(candidate)
-            return web.FileResponse(web_dist / "index.html")
-        app.router.add_get("/",            _spa_root)
-        app.router.add_get("/{tail:.*}",   _spa_fallback)
-        log.info(f"React UI: serving {web_dist} at /")
-    else:
-        async def _spa_missing(request: web.Request):
-            # The overlay must NEVER be told about this in ink. An unstyled
-            # HTML page renders on Chromium's default WHITE background, so
-            # vMix would composite a full-screen white panel -- with a shell
-            # command printed on it -- over the programme feed, in front of
-            # the hall. That is the same fault as the operator boot gate
-            # bleeding onto the overlay, one layer further down, and it sits
-            # on exactly the path that is most likely to hit it: a build
-            # writing dist/ underneath a live browser input.
-            #
-            # For the overlay the honest failure is an empty transparent
-            # stage. The operator still gets the instruction.
-            if request.query.get("overlay") == "1":
-                return web.Response(
-                    status=200, content_type="text/html",
-                    text="<!doctype html><html><head><meta charset='utf-8'>"
-                         "<style>html,body{background:transparent;margin:0}</style>"
-                         "</head><body></body></html>"
-                )
-            return web.Response(
-                status=503, content_type="text/html",
-                text="<h1>UI not built yet</h1><p>Run "
-                     "<code>cd web &amp;&amp; pnpm install &amp;&amp; pnpm build</code> "
-                     "and reload.</p>"
-            )
-        app.router.add_get("/",          _spa_missing)
-        app.router.add_get("/{tail:.*}", _spa_missing)
-        log.info(f"React UI: dist not built — / returns a placeholder")
+    _register_spa_routes(app, Path(__file__).parent / "web" / "dist")
 
     # The clean way out. A stray Ctrl+C is refused, so there has to
     # be a deliberate one, and it has to run the same teardown a normal exit
