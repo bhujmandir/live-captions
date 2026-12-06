@@ -211,7 +211,7 @@ export function PortBanner({ inline = false }: { inline?: boolean } = {}) {
 function stopWords(s: PortStatus, running: boolean): string {
   const h = s.holder!;
   const what = s.legacy
-    ? `This ends the older Live Captions (${h.name}, PID ${h.pid}), then moves this app to ${s.preferred}, where vMix looks.`
-    : `This ends ${h.name} (PID ${h.pid}), then moves Live Captions to ${s.preferred}, where vMix looks. Anything unsaved in that program is lost.`;
+    ? `This ends the older Live Captions (${h.name}, PID ${h.pid}), then moves this app to ${s.preferred}, where the overlay URL points.`
+    : `This ends ${h.name} (PID ${h.pid}), then moves Live Captions to ${s.preferred}, where the overlay URL points. Anything unsaved in that program is lost.`;
   return running ? `${what} Captions are capturing now and stop while the engine restarts; start them again afterwards.` : what;
 }

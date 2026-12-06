@@ -1,20 +1,20 @@
-// The port the engine runs on, against the one vMix knows.
+// The port the engine runs on, against the one the overlay URL names.
 //
-// vMix's browser input stores http://127.0.0.1:8765/?overlay=1 (ADR 0002). An
+// The video mixer's browser input stores http://127.0.0.1:8765/?overlay=1 (ADR 0002). An
 // engine on any other port is healthy and reachable from this page while the
 // hall overlay shows nothing, which is the one combination no other status
 // reports. Everything that says so reads its condition and words from here.
 
 import type { StatusItem } from "./status";
 
-/** The port the vMix preset names. Frozen by ADR 0002. */
-export const VMIX_PORT = 8765;
+/** The port the saved overlay URL names. Frozen by ADR 0002. */
+export const OVERLAY_PORT = 8765;
 export const PORT_MIN = 1024;
 export const PORT_MAX = 65535;
 
-/** The running port when it is known and not the one vMix loads, else null. */
-export function offVmixPort(port: number | null | undefined): number | null {
-  return typeof port === "number" && Number.isInteger(port) && port > 0 && port !== VMIX_PORT ? port : null;
+/** The running port when it is known and not the one the overlay URL names, else null. */
+export function offOverlayPort(port: number | null | undefined): number | null {
+  return typeof port === "number" && Number.isInteger(port) && port > 0 && port !== OVERLAY_PORT ? port : null;
 }
 
 /**
@@ -23,19 +23,19 @@ export function offVmixPort(port: number | null | undefined): number | null {
  */
 export function portWarning(port: number, urlShown = true): string {
   const which = urlShown ? "this URL" : "the overlay URL from Live";
-  return `Running on port ${port}. vMix's overlay input still points at ${VMIX_PORT} unless you changed it: `
-    + `paste ${which} into the input and save the preset, or switch back to ${VMIX_PORT}.`;
+  return `Running on port ${port}. The overlay URL saved in your video mixer still uses ${OVERLAY_PORT} unless you changed it: `
+    + `paste ${which} into its browser input, or switch back to ${OVERLAY_PORT}.`;
 }
 
 /** The status strip's item, or null when the port is the expected one or unknown. */
 export function portStatus(port: number | null | undefined): StatusItem | null {
-  const p = offVmixPort(port);
+  const p = offOverlayPort(port);
   if (p === null) return null;
   return {
     label: `Port ${p}`,
     tone: "warn",
-    detail: `The engine is on port ${p}, not ${VMIX_PORT}. vMix's overlay input still points at ${VMIX_PORT} `
-      + `unless you changed it, so the hall overlay shows nothing until the preset is edited. Live has the URL to paste.`,
+    detail: `The engine is on port ${p}, not ${OVERLAY_PORT}. The overlay URL saved in your video mixer still uses ${OVERLAY_PORT} `
+      + `unless you changed it, so the hall overlay shows nothing until it is updated. Live has the URL to paste.`,
   };
 }
 
@@ -108,7 +108,7 @@ export function normalizePortStatus(raw: unknown): PortStatus | null {
 }
 
 export type BannerModel = {
-  /** Where vMix looks: the shell's preferred port, or 8765 in a browser. */
+  /** The port the overlay URL names: the shell's preferred port, or 8765 in a browser. */
   preferred: number;
   /** Where the engine is. The Copy action builds its URL from this. */
   actual: number;
@@ -138,20 +138,20 @@ export function portBanner(
       preferred,
       actual,
       message: `Port ${preferred} was busy, so Live Captions is running on ${actual}. `
-        + `vMix's overlay input points at ${preferred} until you update it.`,
+        + `The overlay URL saved in your video mixer uses ${preferred} until you update it.`,
       move: can.reclaim
         ? { disabled: status.preferredBusy, reason: status.preferredBusy ? stillBusy(status) : null }
         : null,
       details: true,
     };
   }
-  const p = offVmixPort(enginePort);
+  const p = offOverlayPort(enginePort);
   if (p === null) return null;
   return {
-    preferred: VMIX_PORT,
+    preferred: OVERLAY_PORT,
     actual: p,
-    message: `Live Captions is running on port ${p}, not ${VMIX_PORT}. `
-      + `vMix's overlay input points at ${VMIX_PORT} until you update it.`,
+    message: `Live Captions is running on port ${p}, not ${OVERLAY_PORT}. `
+      + `The overlay URL saved in your video mixer uses ${OVERLAY_PORT} until you update it.`,
     move: null,
     details: false,
   };
@@ -179,7 +179,7 @@ export function holderDetails(s: PortStatus, now: number = Date.now()): HolderDe
   if (!s.preferredBusy) {
     return {
       title: `${p} is free now`,
-      body: `Whatever was using it has stopped. Move back to ${p} and vMix's overlay input works again without changes.`,
+      body: `Whatever was using it has stopped. Move back to ${p} and the saved overlay URL works again without changes.`,
       rows: [], canStop: false, stopNote: null,
     };
   }

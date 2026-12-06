@@ -326,7 +326,7 @@ def test_port_auto_moves_on_and_says_so_loudly(monkeypatch, tmp_path, ran_on, ca
     err = capsys.readouterr().err
     assert "USING PORT 8767 INSTEAD" in err
     assert "http://127.0.0.1:8767/?overlay=1" in err
-    assert "vMix's preset points at port 8765" in err
+    assert "The saved overlay URL names port 8765" in err
     assert "older Live Captions" in err
 
 

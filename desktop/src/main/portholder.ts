@@ -19,7 +19,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 
-export const HALL_PORT = 8765; // ADR 0002: vMix composites the overlay from this port
+export const HALL_PORT = 8765; // ADR 0002: the saved overlay URL names this port
 const CMD_TIMEOUT_MS = 3000;
 
 export interface Holder {
@@ -226,7 +226,6 @@ export function friendlyName(processName: string, commandLine?: string): string 
     return "Python";
   }
   if (/^node$|\bnode\b/.test(both)) return "Node.js";
-  if (/vmix/i.test(both)) return "vMix";
   const name = proc || exe;
   return name ? name.charAt(0).toUpperCase() + name.slice(1) : "An unknown program";
 }

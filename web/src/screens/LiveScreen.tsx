@@ -363,7 +363,7 @@ export function LiveScreen() {
               )}
             </RailGroup>
 
-            <RailGroup title="Overlay URL" hint="Paste into a vMix Web Browser input.">
+            <RailGroup title="Overlay URL" hint="Paste into your video mixer's browser input.">
               <OverlayUrlCard compact />
             </RailGroup>
           </aside>
@@ -446,7 +446,7 @@ function HallPreview() {
         )}
       </div>
       <figcaption className="text-2xs text-fgSubtle">
-        The overlay as vMix draws it. Whether it is on air can only be seen on the output itself.
+        The overlay as the video mixer draws it. Whether it is on air can only be seen on the output itself.
       </figcaption>
     </figure>
   );

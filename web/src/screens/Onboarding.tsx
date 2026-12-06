@@ -234,7 +234,7 @@ const HEADINGS: Record<StepId, string> = {
   speech:   "Choose who listens and who translates",
   audio:    "Choose the input the speech comes in on",
   glossary: "The glossary",
-  overlay:  "Put the overlay into vMix",
+  overlay:  "Put the overlay into your video mixer",
   startup:  "When this computer starts",
   done:     "Ready to caption",
 };
@@ -243,7 +243,7 @@ function WelcomeStep() {
   return (
     <div className="grid gap-6">
       <p className="text-base text-fgMuted">
-        Speech comes in from the desk, is translated, and appears on the overlay that vMix puts over the picture.
+        Speech comes in from the desk, is translated, and appears on the overlay your video mixer puts over the picture.
         The sabha reads two whole lines at a time.
       </p>
       {/* The thing itself: a frame of the hall screen with two lines on the panel. */}
@@ -263,7 +263,7 @@ function WelcomeStep() {
         <li>Bring across settings from an earlier installation, if there is one.</li>
         <li>Add the keys for the speech and translation services, and test them.</li>
         <li>Choose the audio input, and check its level.</li>
-        <li>Check the glossary, and copy the overlay URL into vMix.</li>
+        <li>Check the glossary, and copy the overlay URL into your video mixer.</li>
       </ol>
     </div>
   );
@@ -553,8 +553,8 @@ function OverlayStep({ onCopied }: { onCopied: () => void }) {
   return (
     <div className="grid gap-5">
       <p className="text-base text-fgMuted">
-        vMix draws the captions from a Web Browser input that loads this URL. A profile keeps the URL short, and lets the look be
-        changed later from the Appearance screen without anyone re-saving the vMix preset.
+        Your video mixer draws the captions from a browser input that loads this URL. A profile keeps the URL short, and lets the look be
+        changed later from the Appearance screen without anyone editing the URL in the mixer.
       </p>
       <div className="grid gap-2">
         <span className="text-sm font-medium text-fg">Overlay URL</span>
@@ -564,9 +564,9 @@ function OverlayStep({ onCopied }: { onCopied: () => void }) {
       </div>
       <ol className="grid gap-3 text-sm">
         {[
-          "In vMix, add an input: Web Browser. Paste the URL.",
+          "In your video mixer, add a browser input (or browser source). Paste the URL.",
           "Size it to the production's resolution, normally 1920 × 1080.",
-          "Put it on an overlay channel, and look at it in Preview before it goes to Program.",
+          "Put it over the picture, and look at it in preview before it goes to program.",
         ].map((t, n) => (
           <li key={n} className="flex gap-3">
             <span className="grid h-5 w-5 shrink-0 place-items-center rounded-full border border-border text-2xs text-fgMuted tabular">{n + 1}</span>
@@ -574,8 +574,8 @@ function OverlayStep({ onCopied }: { onCopied: () => void }) {
           </li>
         ))}
       </ol>
-      <Notice tone="info" icon={Info} title="vMix's browser is from 2016">
-        The Web Browser input runs an old Chromium, not the browser on this screen. Check the overlay in vMix's own Preview: what works
+      <Notice tone="info" icon={Info} title="The mixer's browser may be old">
+        A browser input can run a browser years older than the one on this screen. Check the overlay in the mixer's own preview: what works
         here has not worked until it works there.
       </Notice>
     </div>
@@ -593,7 +593,7 @@ function StartupStep() {
   return (
     <div className="grid gap-5">
       <p className="text-base text-fgMuted">
-        The overlay in vMix only shows captions while the server runs. Starting it at sign-in means a restarted computer is ready
+        The overlay in your video mixer only shows captions while the server runs. Starting it at sign-in means a restarted computer is ready
         without anyone remembering to open anything. Closing the window never stops captions; the app stays in the tray.
       </p>
       {error && <Notice tone="fault" icon={AlertCircle}>{error}</Notice>}
@@ -626,14 +626,14 @@ function DoneStep({ all, draft, overlayCopied }: { all: SettingDef[]; draft: Dra
   const info = useShell((s) => s.info);
   const items: Array<{ ok: boolean | null; text: string }> = [
     { ok: listenSet, text: listenSet === null ? "Keys are managed in the server's .env file." : listenSet ? "A listening key is saved. One that does not work shows on Live as a speech link fault." : "The listening key is missing: captions cannot start." },
-    { ok: overlayCopied ? true : null, text: overlayCopied ? "The overlay URL was copied for vMix." : "Copy the overlay URL from Live whenever vMix needs it." },
+    { ok: overlayCopied ? true : null, text: overlayCopied ? "The overlay URL was copied for the video mixer." : "Copy the overlay URL from Live whenever the video mixer needs it." },
     // Loaded is not reviewed: this line never gets a tick.
     { ok: info?.glossary && !info.glossary.loaded ? false : null, text: info?.glossary?.loaded ? "The glossary is loaded. It still needs a Gujarati reader's review." : "Check the glossary before relying on the terminology." },
   ];
   return (
     <div className="grid gap-5">
       <p className="text-base text-fgMuted">
-        Open Live and press Start captions. Look at the output itself, in vMix or on the stream, to see that captions are on air:
+        Open Live and press Start captions. Look at the output itself, in the video mixer or on the stream, to see that captions are on air:
         nothing inside this app can see that.
       </p>
       <ul className="grid gap-2.5">

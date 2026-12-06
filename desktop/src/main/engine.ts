@@ -302,7 +302,7 @@ export class EngineSupervisor extends EventEmitter {
       log.warn(`engine: port ${pref} is busy (${p.detail}); looking for a free one above it`);
     }
     for (let port = pref + 1; port <= Math.min(65535, pref + FALLBACK_RANGE); port++) {
-      if (port === HALL_PORT) continue; // never take vMix's port as somebody's fallback
+      if (port === HALL_PORT) continue; // never take the overlay URL's port as somebody's fallback
       if (await isPortFree(port)) return { kind: "spawn", port };
     }
     return { kind: "none" };

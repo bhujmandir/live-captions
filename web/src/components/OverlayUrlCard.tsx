@@ -11,7 +11,7 @@ import { Select } from "@/components/ui/input";
 import { toast } from "@/components/ui/toast";
 import { Check, Copy } from "lucide-react";
 import { cn } from "@/lib/utils";
-import { offVmixPort } from "@/port";
+import { offOverlayPort } from "@/port";
 import { PortWarning } from "@/components/PortWarning";
 
 const LAYOUT = "__layout__";
@@ -62,7 +62,7 @@ export function OverlayUrlCard({
   // The engine's origin, which differs from this page's under `pnpm dev`.
   const port = useShell((s) => s.info?.port ?? null);
   const base = engineOrigin(window.location, port);
-  const offPort = offVmixPort(port);
+  const offPort = offOverlayPort(port);
   const url = useMemo(
     () => (choice && choice !== LAYOUT ? buildProfileUrl(choice, base) : buildOverlayUrl(settings, base)),
     [choice, settings, base],
@@ -119,7 +119,7 @@ export function OverlayUrlCard({
       {manual && <p className="text-2xs text-fgMuted">This browser would not copy. The URL is selected: press Ctrl+C or Cmd+C.</p>}
       {choice && choice === defaultName && (
         <p className="text-2xs text-fgSubtle">
-          This is the hall default, so vMix's plain overlay URL (<span className="font-mono">/?overlay=1</span>) shows it too.
+          This is the hall default, so the plain overlay URL (<span className="font-mono">/?overlay=1</span>) shows it too.
         </p>
       )}
       {offPort !== null && <PortWarning port={offPort} className={compact ? "px-3 py-2.5" : undefined} />}

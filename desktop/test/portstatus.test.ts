@@ -110,7 +110,7 @@ test("samePortStatus compares by value", () => {
 test("the fallback notification says what happened and both ways out", () => {
   assert.deepEqual(fallbackNotice(8765, 8766), {
     title: "Live Captions is on port 8766",
-    body: "Port 8765 was busy, so Live Captions is running on 8766. Update the vMix overlay URL or move back to 8765.",
+    body: "Port 8765 was busy, so Live Captions is running on 8766. Update the overlay URL in your video mixer or move back to 8765.",
   });
   assert.match(movedBackNotice(8765, 8766).body, /moved back from 8766/);
   assert.equal(trayPortLine(8765, 8766), "Running on port 8766 (not 8765)");

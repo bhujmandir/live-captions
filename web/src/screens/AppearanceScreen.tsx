@@ -280,7 +280,7 @@ function BackdropPicker({ value, onChange }: { value: Backdrop; onChange: (b: Ba
           onChange(v);
         }}
         options={[
-          { value: "checker", label: "Transparent", title: "As vMix keys it: nothing behind" },
+          { value: "checker", label: "Transparent", title: "As the video mixer keys it: nothing behind" },
           { value: "dark", label: "Dark" },
           { value: "light", label: "Bright", title: "A bright scene: where the panel matters" },
           { value: "pic", label: "Picture", disabled: !list || list.length === 0,
@@ -500,12 +500,12 @@ function Inspector() {
         />
         <ToggleRow
           label="Fill the full browser width"
-          help="For an overlay opened in an ordinary browser window rather than a sized vMix input."
+          help="For an overlay opened in an ordinary browser window rather than a sized browser input."
           checked={s.overlayFitWidth}
           onChange={(v) => { set({ overlayFitWidth: v }); commit(); }}
         />
         <div className="grid gap-1.5 pt-1">
-          <span className="text-xs text-fgMuted">Overlay URL for vMix</span>
+          <span className="text-xs text-fgMuted">Overlay URL for the video mixer</span>
           <OverlayUrlCard compact initialProfile={editing ?? undefined} />
         </div>
       </Group>
@@ -526,7 +526,7 @@ function BackgroundGroup() {
     s.bgImage || pickingPicture ? "picture" : s.bg === "transparent" || !s.bg ? "none" : "colour";
 
   return (
-    <Group title="Background" hint="Behind the whole overlay. Anything but None covers the video vMix lays the overlay over.">
+    <Group title="Background" hint="Behind the whole overlay. Anything but None covers the video the overlay is laid over.">
       <Segmented<"none" | "colour" | "picture">
         aria-label="Background"
         size="sm"
@@ -538,7 +538,7 @@ function BackgroundGroup() {
           if (v === "picture") setPickingPicture(true);
         }}
         options={[
-          { value: "none", label: "None", title: "Transparent: vMix keys the captions over the video" },
+          { value: "none", label: "None", title: "Transparent: the video mixer keys the captions over the video" },
           { value: "colour", label: "Colour" },
           { value: "picture", label: "Picture" },
         ]}

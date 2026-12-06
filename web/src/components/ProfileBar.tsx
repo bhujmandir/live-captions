@@ -34,7 +34,7 @@ import { cn } from "@/lib/utils";
 // separate, deliberate button because it changes the hall screen mid-line.
 //
 // It says "overlays", never "on air": the server sees overlay pages that are
-// open, not which vMix output carries them (CONTEXT.md, "on air").
+// open, not which mixer output carries them (CONTEXT.md, "on air").
 //
 // Every question is asked in the page's own dialog or popover, never with the
 // browser's confirm(), which would freeze the operator's machine mid-katha.
@@ -206,8 +206,8 @@ export function ProfileBar() {
       await api.setDefaultProfile(isDefault ? null : editing);
       await refresh();
       toast(isDefault
-        ? "No hall default. vMix's plain overlay URL goes back to its stored layout on its next load."
-        : `“${editing}” is the hall default. vMix's plain overlay URL shows it from its next load, or now with Apply now.`,
+        ? "No hall default. The plain overlay URL goes back to its stored layout on its next load."
+        : `“${editing}” is the hall default. The plain overlay URL shows it from its next load, or now with Apply now.`,
         "info");
     } catch (e) {
       toast(apiErrorMessage(e), "fault");
@@ -350,7 +350,7 @@ export function ProfileBar() {
           </Badge>
         )}
         {isDefault && (
-          <Badge variant="accent" title="vMix's plain overlay URL (no profile=) loads this profile.">
+          <Badge variant="accent" title="The plain overlay URL (no profile=) loads this profile.">
             <Star className="h-3 w-3 fill-current" aria-hidden /> Hall default
           </Badge>
         )}
@@ -394,8 +394,8 @@ export function ProfileBar() {
                 <p className="text-xs leading-relaxed text-fgMuted">
                   {applyReach > 0
                     ? <>{applyReach === 1 ? "The open overlay showing it" : `The ${applyReach} open overlays showing it`}
-                        {isDefault ? " (and any on vMix's plain overlay URL)" : ""} {applyReach === 1 ? "changes" : "change"} straight
-                        away, in the middle of whatever line is up. If vMix has one on program, the hall sees it.</>
+                        {isDefault ? " (and any on the plain overlay URL)" : ""} {applyReach === 1 ? "changes" : "change"} straight
+                        away, in the middle of whatever line is up. If the video mixer has one on program, the hall sees it.</>
                     : <>No overlay showing it has reported in the last few seconds, so nothing changes now.
                         Overlays pick it up when they next load.</>}
                 </p>
@@ -513,7 +513,7 @@ function removeWarning(entry: ProfileEntry | null, isDefault: boolean, screens: 
       + (screens > 0 ? `The ${screens === 1 ? "overlay" : `${screens} overlays`} on it change on their next load.` : "");
   }
   const parts = ["This cannot be undone."];
-  if (isDefault) parts.push("It is the hall default: vMix's plain overlay URL goes back to its stored layout.");
+  if (isDefault) parts.push("It is the hall default: the plain overlay URL goes back to its stored layout.");
   if (screens > 0) parts.push(`${screens === 1 ? "An overlay is" : `${screens} overlays are`} loading it by name and will show the standard layout on their next load.`);
   return parts.join(" ");
 }

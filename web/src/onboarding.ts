@@ -16,7 +16,7 @@ export const STEP_TITLES: Record<StepId, string> = {
   speech:   "Speech and translation",
   audio:    "Audio input",
   glossary: "Glossary",
-  overlay:  "Overlay in vMix",
+  overlay:  "Overlay in the video mixer",
   startup:  "Startup",
   done:     "Ready",
 };

@@ -2,7 +2,7 @@ import { useState } from "react";
 import { TriangleAlert } from "lucide-react";
 import { useStore } from "@/store";
 import { DESKTOP } from "@/shell/window-chrome";
-import { bannerShowing, portQuietLine, portWarning, VMIX_PORT } from "@/port";
+import { bannerShowing, portQuietLine, portWarning, OVERLAY_PORT } from "@/port";
 import { useShell } from "@/shell/app-state";
 import { Notice } from "@/components/ui/misc";
 import { Button } from "@/components/ui/button";
@@ -30,11 +30,11 @@ export function PortWarning({ port, urlShown = true, className }: { port: number
 
   const switchBack = async () => {
     try {
-      const r = await DESKTOP!.setPort!(VMIX_PORT);
-      if (r && r.ok === false) toast(`Could not switch to ${VMIX_PORT}: ${r.reason || "the app gave no reason"}.`, "fault");
-      else toast(`Switching to port ${VMIX_PORT}`, "info");
+      const r = await DESKTOP!.setPort!(OVERLAY_PORT);
+      if (r && r.ok === false) toast(`Could not switch to ${OVERLAY_PORT}: ${r.reason || "the app gave no reason"}.`, "fault");
+      else toast(`Switching to port ${OVERLAY_PORT}`, "info");
     } catch (e: any) {
-      toast(`Could not switch to ${VMIX_PORT}: ${String(e?.message || e)}`, "fault");
+      toast(`Could not switch to ${OVERLAY_PORT}: ${String(e?.message || e)}`, "fault");
     }
   };
 
@@ -54,7 +54,7 @@ export function PortWarning({ port, urlShown = true, className }: { port: number
         <span className="text-fg">{portWarning(port, urlShown)}</span>
         {canSwitch && (
           <span className="mt-2 block">
-            <Button size="sm" variant="secondary" onClick={() => setAsking(true)}>Switch back to {VMIX_PORT}</Button>
+            <Button size="sm" variant="secondary" onClick={() => setAsking(true)}>Switch back to {OVERLAY_PORT}</Button>
           </span>
         )}
       </Notice>
@@ -63,11 +63,11 @@ export function PortWarning({ port, urlShown = true, className }: { port: number
         <ConfirmDialog
           open={asking}
           onOpenChange={setAsking}
-          title={`Switch back to port ${VMIX_PORT}?`}
+          title={`Switch back to port ${OVERLAY_PORT}?`}
           description={running
-            ? `The engine restarts on ${VMIX_PORT}. Captions are capturing now and stop until it is back; start them again afterwards. If something else still holds ${VMIX_PORT}, the app says so and stays on ${port}.`
-            : `The engine restarts on ${VMIX_PORT}, where vMix's overlay input looks. If something else still holds ${VMIX_PORT}, the app says so and stays on ${port}.`}
-          confirmLabel={`Restart on ${VMIX_PORT}`}
+            ? `The engine restarts on ${OVERLAY_PORT}. Captions are capturing now and stop until it is back; start them again afterwards. If something else still holds ${OVERLAY_PORT}, the app says so and stays on ${port}.`
+            : `The engine restarts on ${OVERLAY_PORT}, where the overlay URL points. If something else still holds ${OVERLAY_PORT}, the app says so and stays on ${port}.`}
+          confirmLabel={`Restart on ${OVERLAY_PORT}`}
           destructive={running}
           onConfirm={switchBack}
         />

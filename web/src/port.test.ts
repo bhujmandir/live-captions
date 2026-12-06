@@ -1,25 +1,25 @@
 import { describe, expect, it } from "vitest";
 import {
   bannerShowing, portQuietLine, programLabel,
-  formatSince, holderDetails, normalizePortStatus, offVmixPort, parsePort, portBanner, portStatus, portWarning, VMIX_PORT,
+  formatSince, holderDetails, normalizePortStatus, offOverlayPort, parsePort, portBanner, portStatus, portWarning, OVERLAY_PORT,
 } from "./port";
 
-describe("off the vMix port", () => {
+describe("off the overlay URL's port", () => {
   it("is quiet on 8765 and when the port is unknown", () => {
-    expect(VMIX_PORT).toBe(8765);
+    expect(OVERLAY_PORT).toBe(8765);
     for (const p of [8765, null, undefined, 0, NaN, 8766.5]) {
-      expect(offVmixPort(p as number)).toBeNull();
+      expect(offOverlayPort(p as number)).toBeNull();
       expect(portStatus(p as number)).toBeNull();
     }
   });
 
   it("names any other port, in the warning and the strip", () => {
-    expect(offVmixPort(8766)).toBe(8766);
+    expect(offOverlayPort(8766)).toBe(8766);
     expect(portWarning(8766)).toBe(
-      "Running on port 8766. vMix's overlay input still points at 8765 unless you changed it: "
-      + "paste this URL into the input and save the preset, or switch back to 8765.",
+      "Running on port 8766. The overlay URL saved in your video mixer still uses 8765 unless you changed it: "
+      + "paste this URL into its browser input, or switch back to 8765.",
     );
-    expect(portWarning(8766, false)).toContain("paste the overlay URL from Live into the input");
+    expect(portWarning(8766, false)).toContain("paste the overlay URL from Live into its browser input");
     const s = portStatus(8796)!;
     expect(s.label).toBe("Port 8796");
     expect(s.tone).toBe("warn");
@@ -66,7 +66,7 @@ describe("normalizePortStatus", () => {
 describe("portBanner", () => {
   it("says the shell fell back, in the words asked for", () => {
     const b = portBanner(busy(), 8766, { reclaim: true })!;
-    expect(b.message).toBe("Port 8765 was busy, so Live Captions is running on 8766. vMix's overlay input points at 8765 until you update it.");
+    expect(b.message).toBe("Port 8765 was busy, so Live Captions is running on 8766. The overlay URL saved in your video mixer uses 8765 until you update it.");
     expect(b.actual).toBe(8766);
     expect(b.details).toBe(true);
   });
@@ -87,7 +87,7 @@ describe("portBanner", () => {
     expect(portBanner(null, 8765, { reclaim: false })).toBeNull();
     expect(portBanner(null, null, { reclaim: false })).toBeNull();
     const b = portBanner(null, 8796, { reclaim: true })!;
-    expect(b.message).toBe("Live Captions is running on port 8796, not 8765. vMix's overlay input points at 8765 until you update it.");
+    expect(b.message).toBe("Live Captions is running on port 8796, not 8765. The overlay URL saved in your video mixer uses 8765 until you update it.");
     expect(b.move).toBeNull();
     expect(b.details).toBe(false);
   });

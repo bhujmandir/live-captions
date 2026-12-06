@@ -60,14 +60,14 @@ export function holderPhrase(s: Pick<PortStatus, "holder" | "legacy">): string {
 export function fallbackNotice(preferred: number, actual: number): { title: string; body: string } {
   return {
     title: `Live Captions is on port ${actual}`,
-    body: `Port ${preferred} was busy, so Live Captions is running on ${actual}. Update the vMix overlay URL or move back to ${preferred}.`,
+    body: `Port ${preferred} was busy, so Live Captions is running on ${actual}. Update the overlay URL in your video mixer or move back to ${preferred}.`,
   };
 }
 
 export function movedBackNotice(preferred: number, from: number): { title: string; body: string } {
   return {
     title: `Live Captions is back on port ${preferred}`,
-    body: `Port ${preferred} became free, so Live Captions moved back from ${from}. vMix's overlay URL works again as it was.`,
+    body: `Port ${preferred} became free, so Live Captions moved back from ${from}. The saved overlay URL works again as it was.`,
   };
 }
 

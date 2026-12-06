@@ -7686,7 +7686,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     s = sub.add_parser("serve", parents=[common], help="run the captions server (the default)")
     s.add_argument("--port", type=_port_arg, default=DEFAULT_PORT, metavar="N|auto",
-                   help=f"port to listen on (default {DEFAULT_PORT}, which vMix's overlay URL "
+                   help=f"port to listen on (default {DEFAULT_PORT}, which the saved overlay URL "
                         f"names). auto: {DEFAULT_PORT}, else the next free port. Exit code "
                         f"{EXIT_PORT_IN_USE} if the port is in use")
     s.add_argument("--propresenter", action="store_true",
@@ -7725,7 +7725,7 @@ def _build_parser() -> argparse.ArgumentParser:
                    help="also ask Sarvam and Gemini whether the saved keys work")
 
     sub.add_parser("devices", parents=[common], help="list audio inputs")
-    sub.add_parser("overlay-gate", help="run the vMix overlay gate (tools/vmix/overlay_gate.py); "
+    sub.add_parser("overlay-gate", help="run the overlay gate (start and stop captions from the video mixer's overlay button); "
                                         "its own --help lists its options")
     sub.add_parser("version", help="print the version")
     return p
@@ -8127,7 +8127,7 @@ def port_in_use_message(h: dict, free: "int | None") -> str:
         lead = "To run a second copy anyway" if h["kind"] == "ours" else "To start on another port instead"
         lines.append(f"{lead}:  {_self_command()} serve --port {free}")
         if port == DEFAULT_PORT or free != DEFAULT_PORT:
-            lines.append(f"Note: vMix's overlay input points at "
+            lines.append(f"Note: the overlay URL saved in your video mixer is "
                          f"http://127.0.0.1:{DEFAULT_PORT}/?overlay=1. On port {free} the hall "
                          f"screen shows nothing until that URL is changed to match.")
     else:
@@ -8164,8 +8164,8 @@ def _resolve_auto_port() -> "int | None":
         f"USING PORT {free} INSTEAD.",
         f"Operator page: http://127.0.0.1:{free}/",
         f"Overlay URL:   http://127.0.0.1:{free}/?overlay=1",
-        f"vMix's preset points at port {DEFAULT_PORT}: the hall screen shows NOTHING until",
-        f"the browser input's URL is changed to port {free} and the preset saved.",
+        f"The saved overlay URL names port {DEFAULT_PORT}: the hall screen shows NOTHING until",
+        f"the browser input's URL is changed to port {free} in the video mixer.",
         "!" * 72,
     ])
     try:

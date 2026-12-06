@@ -21,7 +21,7 @@ import {
   Search, RotateCcw, Loader2, AlertCircle, FolderOpen, Copy, RefreshCw, Info,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
-import { offVmixPort, parsePort, VMIX_PORT } from "@/port";
+import { offOverlayPort, parsePort, OVERLAY_PORT } from "@/port";
 import { PortWarning } from "@/components/PortWarning";
 
 // Preferences, generated from GET /api/settings: the server owns the list.
@@ -472,7 +472,7 @@ function useDesktopPrefs() {
 
 function StartupPrefs() {
   const { prefs, error, update } = useDesktopPrefs();
-  const offPort = offVmixPort(useShell((st) => st.info?.port));
+  const offPort = offOverlayPort(useShell((st) => st.info?.port));
   return (
     <section className="grid">
       <LocalHeader title="Startup" description="What this computer does when someone signs in. Applied at once." />
@@ -480,14 +480,14 @@ function StartupPrefs() {
       {offPort !== null && <PortWarning port={offPort} urlShown={false} className="mb-2" />}
       {!prefs ? <Skeleton className="h-24" /> : (
         <>
-          <LocalRow label="Open at sign-in" help="Starts the app, and with it the captions server, when this computer's user signs in. The overlay in vMix needs the server running.">
+          <LocalRow label="Open at sign-in" help="Starts the app, and with it the captions server, when this computer's user signs in. The overlay in your video mixer needs the server running.">
             <Switch checked={prefs.launchAtLogin} onCheckedChange={(v) => update({ launchAtLogin: v })} aria-label="Open at sign-in" />
           </LocalRow>
           <LocalRow label="Start hidden" help="Starts in the tray, without opening this window. Closing the window never stops captions.">
             <Switch checked={prefs.startHidden} onCheckedChange={(v) => update({ startHidden: v })} aria-label="Start hidden" />
           </LocalRow>
-          <LocalRow label="Run the vMix overlay gate" help="Starts and stops captions from vMix's overlay button, and reloads the overlay input if it never loaded.">
-            <Switch checked={prefs.runOverlayGate} onCheckedChange={(v) => update({ runOverlayGate: v })} aria-label="Run the vMix overlay gate" />
+          <LocalRow label="Run the overlay gate" help="Starts and stops captions from the video mixer's overlay button, and reloads the overlay's browser input if it never loaded, where the mixer supports it.">
+            <Switch checked={prefs.runOverlayGate} onCheckedChange={(v) => update({ runOverlayGate: v })} aria-label="Run the overlay gate" />
           </LocalRow>
           <PortField saved={prefs.port} onSave={(port) => update({ port })} />
         </>
@@ -519,12 +519,12 @@ function PortField({ saved, onSave }: { saved: number; onSave: (port: number) =>
       htmlFor="desk-port"
       help={
         <>
-          vMix's overlay input loads a URL with port {VMIX_PORT} in it. On any other port the hall overlay shows
-          nothing until that URL is changed in the vMix preset too. Applies when the engine restarts.
+          The overlay URL saved in your video mixer has port {OVERLAY_PORT} in it. On any other port the hall overlay shows
+          nothing until that URL is changed there too. Applies when the engine restarts.
           {pending && (
             <span className="mt-1 block text-warn">
               Saved as {saved}; the engine is on {running} until it restarts.
-              {saved !== VMIX_PORT && ` vMix's overlay input still points at ${VMIX_PORT} unless you changed it.`}
+              {saved !== OVERLAY_PORT && ` The overlay URL saved in your video mixer still uses ${OVERLAY_PORT} unless you changed it.`}
             </span>
           )}
         </>
@@ -677,7 +677,7 @@ function About() {
         </>
       )}
       {!legacy && (
-        <LocalRow label="First-time setup" help="Walk through keys, input, glossary and the vMix overlay again. Nothing is changed until you save a step.">
+        <LocalRow label="First-time setup" help="Walk through keys, input, glossary and the overlay again. Nothing is changed until you save a step.">
           <Button size="sm" variant="secondary" onClick={() => setOnboardingOpen(true)}>Run setup again</Button>
         </LocalRow>
       )}

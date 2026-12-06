@@ -152,7 +152,7 @@ test("friendly names", () => {
   assert.equal(friendlyName("Python", "uv run live_captions.py"), "Live Captions");
   assert.equal(friendlyName("live-captions", "/opt/Live Captions/resources/engine/live-captions serve"), "Live Captions");
   assert.equal(friendlyName("node", "node server.js"), "Node.js");
-  assert.equal(friendlyName("vMix64.exe"), "vMix");
+  assert.equal(friendlyName("Mixer64.exe"), "Mixer64");
   assert.equal(friendlyName("nginx", "nginx: master process"), "Nginx");
   assert.equal(friendlyName(""), "An unknown program");
 });

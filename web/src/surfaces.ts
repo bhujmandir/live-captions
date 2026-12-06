@@ -84,7 +84,7 @@ export function describeSurfaces(sum: SurfaceSummary, disagreeing: string[]): {
 
   const parts: string[] = [];
   parts.push(o === 0
-    ? "No overlay has reported recently. The vMix overlay reports every few seconds once its page has loaded."
+    ? "No overlay has reported recently. An overlay reports every few seconds once its page has loaded."
     : `${plural(o, "overlay")} reporting.`);
   if (blankOverlays) parts.push(`${plural(blankOverlays, "overlay is", "overlays are")} blank while another surface shows words, on two reads in a row. Look at that output.`);
   if (missing) parts.push(`${plural(missing, "overlay")} asked for a profile that does not exist and ${missing === 1 ? "is" : "are"} showing the default layout.`);
