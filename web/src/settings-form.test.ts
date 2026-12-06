@@ -64,6 +64,13 @@ describe("visible_when", () => {
     expect(isVisible(d, ALL, {})).toBe(false);
     expect(isVisible(d, ALL, { CAPTION_SPEECH: "gemini" })).toBe(true);
   });
+  it("follows an on/off switch (the translator's keep-up settings)", () => {
+    const sw = def({ key: "TRANSLATE_KEEP_UP", type: "bool", value: null, default: false });
+    const hedge = def({ key: "GEMINI_HEDGE_SEC", visible_when: { key: "TRANSLATE_KEEP_UP", equals: true } });
+    expect(isVisible(hedge, [sw, hedge], {})).toBe(false);
+    expect(isVisible(hedge, [sw, hedge], { TRANSLATE_KEEP_UP: true })).toBe(true);
+    expect(isVisible(hedge, [{ ...sw, value: true }, hedge], { TRANSLATE_KEEP_UP: false })).toBe(false);
+  });
   it("shows a setting whose condition names a key the server did not send", () => {
     const d = def({ key: "Y", visible_when: { key: "NOPE", equals: "x" } });
     expect(isVisible(d, ALL, {})).toBe(true);

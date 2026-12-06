@@ -14,7 +14,10 @@ What these hold:
   line costs the timeout, not timeout + Mayura;
 * while Gemini is overloaded, lines skip it for a while (GEMINI_BACKOFF),
   then try it again; a refusal is not overload;
-* each caption logs where its time went, with no caption text.
+* each caption logs where its time went, with no caption text;
+* all of the above sit behind one switch, TRANSLATE_KEEP_UP, OFF by default,
+  and off is the behaviour before them: one caption at a time, Mayura only
+  after Gemini gives up, every line offered to Gemini.
 """
 from __future__ import annotations
 
@@ -38,6 +41,12 @@ class FakeHTTP:
 @pytest.fixture(autouse=True)
 def fresh_backoff(monkeypatch):
     monkeypatch.setattr(lc, "GEMINI_BACKOFF", lc.GeminiBackoff(3, 30.0))
+
+
+@pytest.fixture(autouse=True)
+def keep_up(monkeypatch):
+    """Most tests here are of the switch ON; the last section turns it off."""
+    monkeypatch.setattr(lc, "KEEP_UP", True)
 
 
 # ── the pipeline ─────────────────────────────────────────────────────────────
@@ -250,3 +259,66 @@ async def test_a_refusal_is_an_answer_not_overload(monkeypatch):
     out = await lc._gemini_translate(_Session(200, blocked), "k", "ક", source_lang="gu-IN", target_lang="en-IN")
     assert out is None
     assert backoff.failures == 0
+
+
+# ── the switch: off by default, and off is the old behaviour ─────────────────
+
+def test_the_switch_is_off_unless_turned_on():
+    import os
+    import subprocess
+    import sys
+    code = ("import live_captions as lc; "
+            "print(lc.KEEP_UP, lc.GEMINI_BACKOFF.after)")
+    env = {k: v for k, v in os.environ.items() if k != "TRANSLATE_KEEP_UP"}
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    off = subprocess.run([sys.executable, "-c", code], env=env, cwd=root,
+                         capture_output=True, text=True, check=True).stdout.split()
+    on = subprocess.run([sys.executable, "-c", code], env={**env, "TRANSLATE_KEEP_UP": "on"},
+                        cwd=root, capture_output=True, text=True, check=True).stdout.split()
+    assert off == ["False", "0"], "off by default, and the back-off never trips"
+    assert on == ["True", "3"]
+    import app_config
+    assert app_config.SETTING["TRANSLATE_KEEP_UP"].default is False
+
+
+async def test_off_one_caption_is_translated_and_delivered_at_a_time(
+        clock, broadcaster, state, gemini_only, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(lc, "KEEP_UP", False)
+    started: dict[str, float] = {}
+    finished: dict[str, float] = {}
+    contexts: dict[str, list] = {}
+    delay = {LINES[0]: 0.3, LINES[1]: 0.05, LINES[2]: 0.05}
+
+    async def fake_gemini(session, api_key, text, *, context=None, **kw):
+        started[text] = time.monotonic()
+        contexts[text] = list(context or [])
+        await asyncio.sleep(delay[text])
+        finished[text] = time.monotonic()
+        return "EN " + text
+
+    monkeypatch.setattr(lc, "_gemini_translate", fake_gemini)
+    await run_session(clock, broadcaster, state, LINES)
+    assert started[LINES[1]] >= finished[LINES[0]], "off, line 2 waits for line 1"
+    assert started[LINES[2]] >= finished[LINES[1]]
+    assert caption_texts(broadcaster) == ["EN " + t for t in LINES]
+    assert contexts[LINES[1]], "off, every line has the one before it as context"
+
+
+async def test_off_mayura_is_asked_only_after_gemini_gives_up(rungs, monkeypatch):
+    calls, g, _ = rungs
+    monkeypatch.setattr(lc, "KEEP_UP", False)
+    monkeypatch.setattr(lc, "GEMINI_HEDGE_SEC", 0.02)
+    g.delay, g.result = 0.1, None
+    assert await translate() == "from mayura"
+    assert [c[0] for c in calls] == ["gemini", "mayura"]
+    assert calls[1][1] - calls[0][1] >= 0.09
+
+
+async def test_off_every_line_is_offered_to_gemini_even_after_failures(rungs, monkeypatch):
+    calls, _, _ = rungs
+    monkeypatch.setattr(lc, "KEEP_UP", False)
+    backoff = lc.GeminiBackoff(1, 30.0)
+    backoff.overloaded(time.time(), "HTTP 503")
+    monkeypatch.setattr(lc, "GEMINI_BACKOFF", backoff)
+    assert await translate() == "from gemini"
+    assert [c[0] for c in calls] == ["gemini"]

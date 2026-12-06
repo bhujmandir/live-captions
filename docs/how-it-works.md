@@ -152,7 +152,11 @@ Re-check against real katha audio.
 **Publishing never blocks capture.** A released sentence starts its own
 short-lived task. Nothing awaits the translator inline.
 
-🔴 **Translation runs in parallel; only delivery is in order.** Each task
+🔴 **With `TRANSLATE_KEEP_UP` on, translation runs in parallel; only delivery
+is in order.** It is **off by default**, and off is the behaviour before it
+exactly: one lock around translate-and-deliver, Mayura asked only after Gemini
+gives up, every line offered to Gemini. Some halls would rather every line wait
+for the briefed translator than have any line skip it. On, each task
 starts translating at once and then waits for the caption before it to be
 *delivered* (not to succeed: a caption that failed has said so and must not
 hold the next back). It used to be one lock around translate-and-deliver, so a
@@ -168,9 +172,9 @@ one is not delivered yet. At most 8 translations run at once.
 The back-off is a trade, not a free gain. On that replay, with it off the median
 was 3.2 s (worst the same 7.7 s, none over 8 s) and Gemini translated 40 of 78
 lines; with it on, 2.0 s and 23 of 77. The failures there were spread at random,
-which trips it more than a real outage, which comes in runs, would. It is on by
-default for a sustained outage, when every line would otherwise cost the whole
-timeout; `GEMINI_BACKOFF_AFTER=0` keeps every line briefed.
+which trips it more than a real outage, which comes in runs, would. With the switch on,
+`GEMINI_BACKOFF_AFTER=0` keeps the parallel path and the hedge and still offers
+every line to Gemini.
 
 Every caption logs where its time went, with no caption text in it:
 `caption timing: 2.0s since the last words arrived (3.1s since the first) =
@@ -575,8 +579,9 @@ no rung is allowed to return nothing.
 | `GEMINI_MAX_OUTPUT_TOKENS` | `256` | Stops a runaway answer holding the caption bar. |
 | `GEMINI_TIMEOUT_SEC` | `5.0` | Hard cap; past it, Mayura answers instead. 2.5s was a guess and cut healthy calls. |
 | `GEMINI_CONTEXT_LINES` | `3` | Prior lines offered for pronoun/topic continuity. |
-| `GEMINI_HEDGE_SEC` | `2.5` | No answer by then: Mayura is asked alongside. Gemini keeps its whole timeout and wins if it answers; if not, Mayura's answer is already there, so the line costs the timeout, not timeout + Mayura. `0` = off. |
-| `GEMINI_BACKOFF_AFTER` | `3` | This many overload failures in a row (429, 5xx, timeout, network) send lines straight to Mayura for `GEMINI_BACKOFF_SEC`. A refusal or a 400 is not overload and does not count. `0` = never skip. |
+| `TRANSLATE_KEEP_UP` | `off` | The switch for the three below and for parallel translation. Off: one caption at a time, as before. |
+| `GEMINI_HEDGE_SEC` | `2.5` | Switch on only. No answer by then: Mayura is asked alongside. Gemini keeps its whole timeout and wins if it answers; if not, Mayura's answer is already there, so the line costs the timeout, not timeout + Mayura. `0` = off. |
+| `GEMINI_BACKOFF_AFTER` | `3` | Switch on only. This many overload failures in a row (429, 5xx, timeout, network) send lines straight to Mayura for `GEMINI_BACKOFF_SEC`. A refusal or a 400 is not overload and does not count. `0` = never skip. |
 | `GEMINI_BACKOFF_SEC` | `30` | Then one line tries Gemini again. Lines skipped in this time get Mayura, unbriefed: the glossary does not reach them. |
 | `CAPTION_GLOSSARY` | `glossary.json` | Domain brief + term renderings. Editable without touching code. |
 
@@ -628,10 +633,10 @@ on a healthy call. Whether that is free-tier throttling or the model is not
 yet known. The default is now **5.0s** — do not read the paragraph above as
 describing current behaviour. Note 5.0s is itself above the ~4.0s gap between
 captions at katha pace, so a run of timeouts costs more time than it has. That
-is what happened on 6 December, and why translation is no longer serialised
-(see "Publishing never blocks capture"), Mayura is hedged in at
-`GEMINI_HEDGE_SEC`, and a run of overload failures backs off to Mayura for
-`GEMINI_BACKOFF_SEC`. The timeout itself was left at 5.0s.
+is what happened on 6 December, and why `TRANSLATE_KEEP_UP` exists (see
+"Publishing never blocks capture"): on, translation is not serialised, Mayura
+is hedged in at `GEMINI_HEDGE_SEC`, and a run of overload failures backs off to
+Mayura for `GEMINI_BACKOFF_SEC`. The timeout itself was left at 5.0s.
 
 **The glossary is the part worth maintaining.** It is the only place where
 someone who knows the vocabulary — and not the code — can improve the

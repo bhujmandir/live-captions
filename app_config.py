@@ -283,6 +283,7 @@ LANGUAGES: "tuple[tuple[str, str], ...]" = (
 )
 
 _GEMINI_SPEECH = {"key": "CAPTION_SPEECH", "equals": "gemini"}
+_KEEP_UP = {"key": "TRANSLATE_KEEP_UP", "equals": True}
 
 _LIVE_EXPERIMENTAL = ("Only used when Gemini does the listening, which is experimental "
                       "and untested on live audio.")
@@ -419,22 +420,32 @@ SETTINGS: "list[Setting]" = [
         "consistent. More costs latency.",
         "int", default=3, min=0, step=1, unit="lines"),
     Setting(
+        "TRANSLATE_KEEP_UP", "translation", "Keep up when the translator is slow",
+        "When Gemini is slow or overloaded, captions fall further behind the speaker, "
+        "because each line waits for the one before it. On, lines are translated side by "
+        "side (still shown in the order spoken), Mayura is asked as well when Gemini is "
+        "slow, and Gemini is skipped for a while after repeated failures. Captions stay "
+        "close to the speaker, but some lines get Mayura, without the glossary, and a "
+        "line may not see the one before it as context. Off, every line waits for Gemini.",
+        "bool", default=False),
+    Setting(
         "GEMINI_HEDGE_SEC", "translation", "Ask Mayura alongside after",
         "When Gemini has not answered by then, Mayura is asked as well, so a line Gemini "
         "cannot answer is not also kept waiting for Mayura. Gemini's answer is still used "
         "whenever it arrives within its timeout. 0 turns this off.",
-        "float", default=2.5, min=0.0, unit="s", step=0.5),
+        "float", default=2.5, min=0.0, unit="s", step=0.5, advanced=True, visible_when=_KEEP_UP),
     Setting(
         "GEMINI_BACKOFF_AFTER", "translation", "Skip Gemini after failures",
         "After this many lines in a row with no answer from Gemini (overloaded, or past its "
         "timeout), lines go straight to Mayura for a while instead of each waiting out the "
         "timeout. 0 never skips.",
-        "int", default=3, min=0, step=1, unit="lines"),
+        "int", default=3, min=0, step=1, unit="lines", advanced=True, visible_when=_KEEP_UP),
     Setting(
         "GEMINI_BACKOFF_SEC", "translation", "Skip Gemini for",
         "How long lines go straight to Mayura once Gemini is skipped. Then one line tries "
         "Gemini again. Lines in this time are not briefed with the glossary.",
-        "float", default=30.0, min=0.0, min_exclusive=True, unit="s", step=5.0),
+        "float", default=30.0, min=0.0, min_exclusive=True, unit="s", step=5.0,
+        advanced=True, visible_when=_KEEP_UP),
     Setting(
         "CAPTION_GLOSSARY", "translation", "Glossary file",
         "The brief and the term renderings given to the translator on every line. It is "

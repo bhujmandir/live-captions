@@ -3701,6 +3701,14 @@ GEMINI_TIMEOUT_SEC = _env_float("GEMINI_TIMEOUT_SEC", 5.0)
 # How many previously translated lines to offer as context. Enough to keep
 # pronouns and topic consistent; small enough not to cost latency.
 GEMINI_CONTEXT_LINES = int(_env_float("GEMINI_CONTEXT_LINES", 3))
+# One switch for the three things below that keep captions up with a slow or
+# overloaded translator: parallel translation, the hedge and the back-off.
+# OFF (the default) is the behaviour before them exactly: one caption
+# translated and delivered at a time, Mayura asked only after Gemini gives up,
+# and every line offered to Gemini. Some halls would rather every line wait
+# for the briefed translator than have any line skip it.
+KEEP_UP = (os.environ.get("TRANSLATE_KEEP_UP", "off").strip().lower()
+           in {"1", "on", "true", "yes"})
 # Past this with no answer from Gemini, Mayura is asked ALONGSIDE it. Gemini
 # keeps its whole GEMINI_TIMEOUT_SEC and its answer is used if it comes; the
 # hedge only means that when it does not, Mayura's answer is already in hand
@@ -3751,7 +3759,8 @@ class GeminiBackoff:
         self.until = 0.0
 
 
-GEMINI_BACKOFF = GeminiBackoff(GEMINI_BACKOFF_AFTER, GEMINI_BACKOFF_SEC)
+# With KEEP_UP off it never trips (and so never warns that it has).
+GEMINI_BACKOFF = GeminiBackoff(GEMINI_BACKOFF_AFTER if KEEP_UP else 0, GEMINI_BACKOFF_SEC)
 
 
 def _env_choice(name: str, allowed: tuple[str, ...], default: str) -> str:
@@ -4171,8 +4180,9 @@ async def translate_line(session: aiohttp.ClientSession, text: str, *,
 
     mayura_task: asyncio.Future | None = None
     # While Gemini is overloaded, lines skip it (GEMINI_BACKOFF): each would
-    # wait the whole timeout and then get Mayura anyway.
-    if TRANSLATOR == "gemini" and gemini_key and not GEMINI_BACKOFF.skipping(time.time()):
+    # wait the whole timeout and then get Mayura anyway. KEEP_UP only.
+    skip = KEEP_UP and GEMINI_BACKOFF.skipping(time.time())
+    if TRANSLATOR == "gemini" and gemini_key and not skip:
         gemini_task = asyncio.ensure_future(_gemini_translate(
             session, gemini_key, text,
             source_lang=source_lang, target_lang=target_lang,
@@ -4182,7 +4192,7 @@ async def translate_line(session: aiohttp.ClientSession, text: str, *,
             # The hedge: a slow Gemini starts Mayura alongside it, so a line
             # Gemini cannot answer costs its timeout, not timeout + Mayura.
             # Gemini's answer still wins whenever it comes in time.
-            if sarvam_key and GEMINI_HEDGE_SEC > 0:
+            if KEEP_UP and sarvam_key and GEMINI_HEDGE_SEC > 0:
                 done, _ = await asyncio.wait({gemini_task}, timeout=GEMINI_HEDGE_SEC)
                 if not done:
                     mayura_task = asyncio.ensure_future(ask_mayura())
@@ -4593,18 +4603,31 @@ async def _sarvam_session(client, connect_kwargs: dict, audio_gen,
         # A ceiling, not a queue anyone should reach: speech releases about a
         # sentence a second at most, and the slowest translation is ~7 s.
         translate_slots = asyncio.Semaphore(8)
+        # KEEP_UP off: the lock the pipeline replaced, around translate AND
+        # deliver, exactly as before. asyncio.Lock is FIFO, so spoken order
+        # holds, and each line has the one before it as context.
+        one_at_a_time = asyncio.Lock()
 
         async def _publish(text: str, before: "asyncio.Task | None",
                            span: tuple[float, float], released_at: float) -> None:
-            async with translate_slots:
-                translated = await _translate_sentence(text)
-            translated_at = time.time()
-            if before is not None and not before.done():
-                # Order, not success: a caption that failed has already said so
-                # (_publish_finished) and must not hold the next one back.
-                await asyncio.wait({before})
-            delivered_wait = time.time() - translated_at
-            await _deliver_sentence(text, translated)
+            if KEEP_UP:
+                async with translate_slots:
+                    translated = await _translate_sentence(text)
+                translated_at = time.time()
+                if before is not None and not before.done():
+                    # Order, not success: a caption that failed has already said
+                    # so (_publish_finished) and must not hold the next one back.
+                    await asyncio.wait({before})
+                waited = time.time() - translated_at
+                translating = translated_at - released_at
+                await _deliver_sentence(text, translated)
+            else:
+                async with one_at_a_time:
+                    started_at = time.time()
+                    translated = await _translate_sentence(text)
+                    translating = time.time() - started_at
+                    waited = started_at - released_at
+                    await _deliver_sentence(text, translated)
             first_at, last_at = span
             if last_at:
                 done_at = time.time()
@@ -4616,8 +4639,8 @@ async def _sarvam_session(client, connect_kwargs: dict, audio_gen,
                     f"caption timing: {done_at - last_at:.1f}s since the last words "
                     f"arrived ({done_at - first_at:.1f}s since the first) = "
                     f"held {released_at - last_at:.1f}s in assembly + "
-                    f"translated {translated_at - released_at:.1f}s + "
-                    f"waited {delivered_wait:.1f}s for the caption before")
+                    f"translated {translating:.1f}s + "
+                    f"waited {waited:.1f}s for the caption before")
 
         def _publish_finished(task: "asyncio.Task") -> None:
             """Retire the task AND say something if it died.
