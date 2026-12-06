@@ -5103,6 +5103,32 @@ async def _sarvam_session(client, connect_kwargs: dict, audio_gen,
                     msg_counts[envelope] = msg_counts.get(envelope, 0) + 1
                     log.info(f"{speech_tag}: unknown envelope={envelope!r} d={d}")
         finally:
+            # Stop the sender FIRST. The receive loop has ended, so nothing
+            # sent from here on can come back as a caption; audio it pulls off
+            # the queue now goes into a dead socket and is lost. Left on the
+            # queue, the next connection transcribes it. This used to come
+            # after the in-flight wait below, which let the sender drain up to
+            # SENTENCE_DRAIN_SEC of speech into the closing session, and left a
+            # watchdog reconnect with no audio to reconnect for.
+            #
+            # Cancel REPEATEDLY until it has actually stopped. On Python
+            # 3.10/3.11, `asyncio.wait_for` (which the queue consumer reads
+            # through) drops a cancellation that lands in the same tick as the
+            # `get()` it wraps completing, and the sender simply carries on:
+            # streaming into a socket nothing reads, and, with a live mic that
+            # never runs dry, never finishing, so this block would wait on it
+            # for ever. Fixed in 3.12's wait_for; this holds on either.
+            # Every tick at first, because each tick the sender is left alone
+            # it can take another frame off the queue; then gently, so a
+            # sender slow to unwind cannot spin the event loop.
+            ticks = 0
+            while not sender_task.done():
+                sender_task.cancel()
+                ticks += 1
+                if ticks <= 200:
+                    await asyncio.sleep(0)
+                else:
+                    await asyncio.wait({sender_task}, timeout=0.05)
             # Say the last words of the katha. A session that ends while a
             # sentence is still being assembled must not swallow it.
             tail = assembler.flush()
@@ -5120,17 +5146,10 @@ async def _sarvam_session(client, connect_kwargs: dict, audio_gen,
                     log.warning("gave up waiting for captions still publishing")
                 for task in list(in_flight):
                     task.cancel()
-            # Always tidy up the sender on session exit (clean close or raise).
-            if not sender_task.done():
-                sender_task.cancel()
-                try:
-                    await sender_task
-                except (asyncio.CancelledError, Exception):
-                    pass
             # The watchdog goes LAST, and deliberately so. Every `await` in
-            # this block is a window in which the sender gets to push more
-            # audio at a socket that is already gone, so nothing new may be
-            # awaited ahead of the sender's cancellation above.
+            # this block would be a window in which the sender pushed more
+            # audio at a socket that is already gone, which is why the
+            # sender is cancelled at the top.
             if not drain_task.done():
                 drain_task.cancel()
                 try:
