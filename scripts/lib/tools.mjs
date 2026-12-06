@@ -36,6 +36,15 @@ const UV_ASSETS = {
   "win32-arm64": ["uv-aarch64-pc-windows-msvc.zip", "724279317fee6e5fa8ad1908e4eba2bbe764ef1ece5b3f4597927b62b1fe562a"],
 };
 
+// Windows' own bsdtar (System32\tar.exe) unpacks zips and writes them with -a.
+// Spelled out in full because Git for Windows puts GNU tar.exe earlier on PATH,
+// and GNU tar reads "C:\..." as a remote host ("Cannot connect to C:").
+export function tarCommand() {
+  if (!IS_WIN) return "tar";
+  const sys = path.join(process.env.SystemRoot || process.env.windir || "C:\\Windows", "System32", "tar.exe");
+  return fs.existsSync(sys) ? sys : "tar.exe";
+}
+
 export function hostKey() {
   return `${process.platform}-${process.arch}`;
 }
@@ -149,7 +158,7 @@ export async function bootstrapUv({ yes = false } = {}) {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "uv-"));
   const archive = path.join(tmp, file);
   fs.writeFileSync(archive, buf);
-  const x = sh(IS_WIN ? "tar.exe" : "tar", ["-xf", archive, "-C", tmp]);
+  const x = sh(tarCommand(), ["-xf", archive, "-C", tmp]);
   if (x.status !== 0) throw new Error(`could not unpack ${file}: ${x.stderr}`);
   const exe = IS_WIN ? "uv.exe" : "uv";
   const found = findFileNamed(tmp, exe);

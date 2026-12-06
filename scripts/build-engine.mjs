@@ -23,7 +23,7 @@ import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { ROOT, IS_WIN, PYTHON_VERSION, bootstrapUv, findUv, resolvePnpm, uvEnv } from "./lib/tools.mjs";
+import { ROOT, IS_WIN, PYTHON_VERSION, bootstrapUv, findUv, resolvePnpm, tarCommand, uvEnv } from "./lib/tools.mjs";
 
 const args = new Set(process.argv.slice(2));
 const OUT_DIR = path.join(ROOT, "packaging", "dist");
@@ -186,12 +186,21 @@ function findFile(dir, re, depth = 0) {
 }
 
 // ── 4. Smoke test ───────────────────────────────────────────────────────────
+// Set by the smoke test while the engine runs: what to print when a request fails.
+let smokeDiagnostics = () => "";
+
 async function fetchJson(url, init = {}) {
   let r;
   try {
     r = await fetch(url, { ...init, signal: AbortSignal.timeout(10_000) });
   } catch (err) {
-    die(`${init.method ?? "GET"} ${url} did not answer within 10 s (${err.name ?? err})`);
+    // fetch() reports every socket failure as "TypeError: fetch failed"; the
+    // reason (ECONNREFUSED, ECONNRESET, ...) is on err.cause.
+    const why =
+      err.name === "TimeoutError"
+        ? "did not answer within 10 s"
+        : `failed: ${err.cause?.code ?? err.cause?.message ?? err.message ?? err}`;
+    die(`${init.method ?? "GET"} ${url} ${why}${smokeDiagnostics()}`);
   }
   const text = await r.text();
   let body = null;
@@ -284,6 +293,8 @@ async function smoke(version) {
   };
   // die() exits from inside the try below, which skips `finally`: kill on exit too.
   process.on("exit", kill);
+  smokeDiagnostics = () =>
+    `\n   engine ${exited ? `exited ${JSON.stringify(exited)}` : "still running"}; its console:\n${showLog()}`;
 
   try {
     // The ready line, within 60 s (a cold start on a CI runner is slow).
@@ -375,7 +386,7 @@ function archive(version) {
     const out = path.join(OUT_DIR, `${name}.zip`);
     fs.rmSync(out, { force: true });
     // Windows 10+ ships bsdtar as tar.exe; -a picks zip from the extension.
-    run("tar.exe", ["-a", "-c", "-f", out, "-C", OUT_DIR, "live-captions"]);
+    run(tarCommand(), ["-a", "-c", "-f", out, "-C", OUT_DIR, "live-captions"]);
     if (!fs.existsSync(out)) die(`${out} was not written`);
     ok(`${path.relative(ROOT, out)} (${(fs.statSync(out).size / 1e6).toFixed(1)} MB)`);
   } else {

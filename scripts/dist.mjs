@@ -33,6 +33,7 @@ import {
   envWithPnpmOnPath,
   resolvePnpm,
   sh,
+  tarCommand,
 } from "./lib/tools.mjs";
 
 // ── Arguments ────────────────────────────────────────────────────────────────
@@ -144,8 +145,9 @@ async function preflight({ needUv = true, docker = false } = {}) {
       }
     }
     if (IS_WIN) {
-      const t = sh("tar.exe", ["--version"]);
-      report("tar.exe", t.status === 0 ? t.stdout.split("\n")[0].trim() : null, "Windows 10 1803 or later ships it in System32");
+      const t = sh(tarCommand(), ["--version"]);
+      const line = t.status === 0 ? t.stdout.split("\n")[0].trim() : "";
+      report("tar.exe", /bsdtar/i.test(line) ? line : null, "Windows 10 1803 or later ships bsdtar in System32\\tar.exe");
     }
   }
 
