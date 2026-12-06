@@ -124,8 +124,9 @@ def http(monkeypatch, tmp_path, documented_defaults, no_api_key) -> RecordingHTT
     """
     monkeypatch.setattr(lc, "TRANSLATOR", "gemini")
     monkeypatch.setattr(lc, "GEMINI_API_KEY", "test-key-not-a-real-one")
-    # The two-hop path needs a Sarvam key too, or the session disables the
-    # translate step entirely and never reaches any backend.
+    # With a Sarvam key Mayura is a rung under Gemini, as at the mandir. (It
+    # used to be needed for ANY translation — the session switched the whole
+    # translate step off without one, Gemini included. No longer.)
     monkeypatch.setenv("SARVAM_API_KEY", "test-key-not-a-real-one")
     # The brief and glossary are the mandir's file, not this test's subject.
     # Point at a path that does not exist so the prompt is only what the code

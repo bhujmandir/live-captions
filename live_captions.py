@@ -556,6 +556,18 @@ def derive_pipeline(source: str, target: str) -> dict:
     if source == target:
         return {"sarvam_mode": "transcribe", "sarvam_lang": source,
                 "saaras_output_lang": source, "needs_translation": False}
+    # Gemini Live as the speech service. Its mode, not the translator setting,
+    # decides the shape: "translate" hands back finals already in the target
+    # language (one hop, nothing left to translate — so the source text never
+    # exists, whatever SARVAM_RECORD_SOURCE says); "transcribe" hands back the
+    # source and the ladder translates it. The keys keep their Sarvam names
+    # because every caller reads them; they describe the speech link's output.
+    if SPEECH_SERVICE == "gemini":
+        if GEMINI_LIVE_MODE == "translate":
+            return {"sarvam_mode": "translate", "sarvam_lang": source,
+                    "saaras_output_lang": target, "needs_translation": False}
+        return {"sarvam_mode": "transcribe", "sarvam_lang": source,
+                "saaras_output_lang": source, "needs_translation": True}
     # The one-call shortcut asks Saaras to translate as it transcribes, so
     # the source text never exists. That is fine for Sarvam's own translator
     # and useless for any other: an external translator has nothing to work
@@ -2624,6 +2636,864 @@ async def _wait_before_retry(seconds: float, stop_event: asyncio.Event) -> bool:
         return False
 
 
+# ── Gemini Live: the speech link without Sarvam ──────────────────────────────
+#
+# `GeminiLiveClient` stands in for `AsyncSarvamAI` and presents exactly the
+# surface `_sarvam_session` uses — `speech_to_text_streaming.connect(**kw)` as
+# an async context manager, a session with `transcribe` / `flush` / `close`,
+# and iteration yielding Sarvam-shaped dicts. tests/fakes.py is the double of
+# that surface; this is the real thing behind it, over the Gemini Live API.
+#
+# Protocol, from the Live API docs and reference (Nov 2026):
+#   endpoint  wss://generativelanguage.googleapis.com/ws/
+#             google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent
+#   auth      `x-goog-api-key` header, as the google-genai SDK sends it — the
+#             key never goes in the URL, so no URL in a log or an exception
+#             can leak it.
+#   client    {"setup": {...}} first and only once; then
+#             {"realtimeInput": {"audio": {"data", "mimeType"}}} and
+#             {"realtimeInput": {"audioStreamEnd": true}}.
+#   server    {"setupComplete": {}} once, then {"serverContent": {
+#             "inputTranscription": {"text"}, "outputTranscription": {"text"},
+#             "modelTurn", "turnComplete", "generationComplete", ...}},
+#             {"goAway": {"timeLeft"}}, {"sessionResumptionUpdate"},
+#             {"usageMetadata"}. A refused setup arrives as a WebSocket close
+#             whose reason is the server's explanation.
+#
+# Two facts from that shape the code below:
+#
+# 1. **Transcripts arrive as pieces, not finals.** A piece can split a word,
+#    and the next piece carries its own leading space, so pieces are joined
+#    RAW. A final is cut on terminal punctuation, on a turn/generation
+#    boundary, after a short quiet on the link, or on flush. The pieces are
+#    small; `SentenceAssembler` downstream does the joining into sentences,
+#    exactly as it does for Saaras's breath-length finals.
+#
+# 2. **A connection lives about ten minutes**, and the server says so with a
+#    `goAway` before it ends it. The supervisor blanks the hall overlay on
+#    every session end, so a routine rotation must be invisible to it: the
+#    replacement socket is opened and set up while the old one still carries
+#    the audio, the switch happens at a quiet moment (or at the deadline),
+#    the old socket drains its trailing transcripts for a few seconds, and
+#    only then is it closed. Iteration never ends for a rotation. Only when no
+#    replacement can be had does the session end, and then the supervisor
+#    reconnects in the ordinary way.
+#
+# No session resumption: each connection is a fresh Live session. Translation
+# leans on a sentence or two of context, not on ten minutes of it, and a
+# resumed session could not be held open beside its predecessor for the
+# make-before-break overlap. Fresh sessions also keep every connection well
+# under the 15-minute audio-session limit and the context window, so
+# context-window compression is asked for only as a backstop — and dropped,
+# once and for the life of the process, if the model refuses it.
+#
+# Timers run on the event loop's clock, never `time.time()`: there is no
+# ticker task. The idle cut, the drain of a retired socket and the rotation
+# deadlines are all a timeout on the inbox wait inside `__anext__`, which the
+# supervisor is always parked in. A ticker was measured, elsewhere in this
+# file, to delay the discovery of a dropped connection.
+
+_GEMINI_LIVE_URL = ("wss://generativelanguage.googleapis.com/ws/"
+                    "google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent")
+# A final is cut once no new transcript piece has arrived for this long.
+_GEMINI_LIVE_IDLE_CUT_SEC = _env_float("GEMINI_LIVE_IDLE_CUT_SEC", 1.0)
+# Rotate proactively at this connection age, ahead of the ~10 min lifetime the
+# docs give, so a missed or late goAway cannot end the session. 0 disables.
+_GEMINI_LIVE_ROTATE_SEC = _env_float("GEMINI_LIVE_ROTATE_SEC", 480.0)
+# How long a proactive rotation may wait for a quiet moment before switching
+# mid-sentence anyway.
+_GEMINI_LIVE_ROTATE_GRACE_SEC = _env_float("GEMINI_LIVE_ROTATE_GRACE_SEC", 60.0)
+# Switch this long before a goAway's deadline, so the old socket still has time
+# to drain.
+_GEMINI_LIVE_GOAWAY_MARGIN_SEC = _env_float("GEMINI_LIVE_GOAWAY_MARGIN_SEC", 3.0)
+# After a switch, the old socket keeps receiving trailing transcripts this long.
+_GEMINI_LIVE_DRAIN_SEC = _env_float("GEMINI_LIVE_DRAIN_SEC", 3.0)
+# Connect + setup must complete inside this.
+_GEMINI_LIVE_SETUP_TIMEOUT_SEC = _env_float("GEMINI_LIVE_SETUP_TIMEOUT_SEC", 10.0)
+# After flush(), iteration ends once the link has been quiet for the idle window
+# AND at least FLUSH_MIN has passed, and in any case after FLUSH_MAX. The floor
+# exists because the model's answer to the last audio can take longer than the
+# idle window to START arriving: ending 1s after audioStreamEnd would swallow
+# the last sentence of every replay. Sarvam's equivalent drain allows 5s.
+_GEMINI_LIVE_FLUSH_MIN_SEC = _env_float("GEMINI_LIVE_FLUSH_MIN_SEC", 3.0)
+_GEMINI_LIVE_FLUSH_MAX_SEC = _env_float("GEMINI_LIVE_FLUSH_MAX_SEC", 6.0)
+# WebSocket protocol ping interval. The google-genai SDK runs the websockets
+# library's 20s default against this endpoint, so the service answers pings.
+_GEMINI_LIVE_HEARTBEAT_SEC = _env_float("GEMINI_LIVE_HEARTBEAT_SEC", 30.0)
+# After a replacement fails to open, wait this long before trying another.
+_GEMINI_LIVE_ROTATE_RETRY_SEC = _env_float("GEMINI_LIVE_ROTATE_RETRY_SEC", 15.0)
+# Audio held while the current socket has died and its replacement is still
+# completing setup. Bounded: stale audio is worth less than current audio.
+_GEMINI_LIVE_HELD_AUDIO_SEC = 8.0
+# The docs recommend 100 ms of audio per realtimeInput message.
+_GEMINI_LIVE_CHUNK_MS = 100
+# Ask for context-window compression (a backstop; see above).
+_GEMINI_LIVE_COMPRESSION = (os.environ.get("GEMINI_LIVE_COMPRESSION", "on").strip().lower()
+                            not in {"0", "off", "false", "no"})
+# Echo speech that is already in the target language instead of staying
+# silent for it. A swami who drops into English for a sentence should still be
+# captioned when the English side of the link is what reaches the screen.
+_GEMINI_LIVE_ECHO_TARGET = (os.environ.get("GEMINI_LIVE_ECHO_TARGET", "on").strip().lower()
+                            not in {"0", "off", "false", "no"})
+# Models that refused contextWindowCompression at setup. Same idea as
+# `_NO_THINKING_CONFIG`: try once, remember, move on.
+_GEMINI_LIVE_NO_COMPRESSION: set[str] = set()
+# Terminal punctuation followed by optional closing brackets/quotes, at a word
+# boundary. "3.5" is not a sentence end: the stop must be followed by
+# whitespace or the end of the buffer.
+_GEMINI_LIVE_CUT_RE = re.compile(r'[.!?।॥][)\]"\'”’]*(?=\s|$)')
+
+
+class GeminiLiveSetupError(ConnectionError):
+    """The Live API would not open a session. The message carries the server's reason."""
+
+
+def _gemini_live_lang(code: str | None, default: str = "") -> str:
+    """'gu-IN' → 'gu', 'en-IN' → 'en'. The Live API takes short BCP-47 codes."""
+    code = (code or "").strip()
+    if not code:
+        return default
+    return code.split("-")[0].lower()
+
+
+def _gemini_live_duration(value) -> float | None:
+    """A protobuf Duration as JSON: '12.5s', or {'seconds': 12, 'nanos': ...}."""
+    try:
+        if isinstance(value, (int, float)):
+            return float(value)
+        if isinstance(value, str):
+            v = value.strip()
+            return float(v[:-1] if v.endswith("s") else v)
+        if isinstance(value, dict):
+            return float(value.get("seconds", 0) or 0) + float(value.get("nanos", 0) or 0) / 1e9
+    except (TypeError, ValueError):
+        pass
+    return None
+
+
+def build_gemini_live_instruction(*, source_lang: str, target_lang: str,
+                                  brief: str = "", glossary: dict | None = None) -> str:
+    """The systemInstruction for a Live translate session.
+
+    Rendered the way `build_gemini_request` renders the brief and glossary for
+    the text translator, so the two paths are briefed alike. The Live model
+    accepts instructions that guide translation only — nothing about output
+    format, which it may ignore or be degraded by — so the formatting rules
+    the text path carries are deliberately not repeated here.
+    """
+    src = langname(source_lang).split("  ")[0].strip()
+    tgt = langname(target_lang).split("  ")[0].strip()
+    rules = [
+        f"The speaker is speaking {src}. Translate into {tgt}.",
+        "Keep proper nouns, deity names and place names as names.",
+    ]
+    if brief:
+        rules.insert(0, f"Context: {brief}")
+    if glossary:
+        pairs = "; ".join(f"{k} = {v}" for k, v in glossary.items())
+        rules.append(f"Use these renderings for these terms: {pairs}.")
+    return "\n".join(rules)
+
+
+class _GeminiLiveConnection:
+    """One WebSocket to the Live API, and the transcript it is building."""
+
+    def __init__(self, serial: int):
+        self.serial = serial
+        self.ws: aiohttp.ClientWebSocketResponse | None = None
+        self.reader: asyncio.Task | None = None
+        self.opened_at = 0.0
+        self.buffer = ""                       # raw transcript pieces, joined as-is
+        self.last_piece_at: float | None = None
+        self.dead = False
+        self.retire_at: float | None = None    # set once audio has moved off it
+        self.close_code: int | None = None
+        self.close_reason = ""
+        self.clean_close = False               # a close frame arrived, not just EOF
+
+    def describe_close(self) -> str:
+        return f"close code {self.close_code}, reason {self.close_reason or '(none given)'!r}"
+
+
+class GeminiLiveSession:
+    """The `ws` that `_sarvam_session` sees. One per `connect()`; it may span
+    several Live API connections as they rotate underneath it."""
+
+    def __init__(self, *, api_key: str, url: str, model: str, mode: str,
+                 setup: dict, flush_ends_session: bool):
+        self._api_key = api_key
+        self._url = url
+        self._model = model
+        self._mode = mode
+        self._setup = setup
+        self._flush_ends_session = flush_ends_session
+        self._http: aiohttp.ClientSession | None = None
+        self._serial = 0
+        self._current: _GeminiLiveConnection | None = None
+        self._replacement: _GeminiLiveConnection | None = None   # set up, not yet carrying audio
+        self._replacement_task: asyncio.Task | None = None       # opening one
+        self._switch_deadline: float | None = None
+        self._next_rotation_try_at = 0.0
+        self._retiring: list[_GeminiLiveConnection] = []
+        self._closers: set[asyncio.Task] = set()
+        self._inbox: asyncio.Queue = asyncio.Queue()
+        self._outbox: collections.deque = collections.deque()
+        self._held_audio: collections.deque = collections.deque()
+        self._held_sec = 0.0
+        self._speaking = False
+        self._audio_since_final = 0.0
+        self._flushing_since: float | None = None
+        self._ended = False                     # iteration is over (outbox still drains)
+        self._pending_exc: BaseException | None = None
+        self._closed = False
+
+    # ── helpers ───────────────────────────────────────────────────────────
+    @staticmethod
+    def _now() -> float:
+        return asyncio.get_running_loop().time()
+
+    def _scrub(self, text: str) -> str:
+        return text.replace(self._api_key, "***") if self._api_key else text
+
+    @staticmethod
+    def _closed_error():
+        import websockets.exceptions as _wse
+        return _wse.ConnectionClosedError(None, None)
+
+    def _connections(self) -> list[_GeminiLiveConnection]:
+        return ([self._current] if self._current else []) + list(self._retiring)
+
+    # ── opening a connection ──────────────────────────────────────────────
+    async def _start(self) -> None:
+        self._http = aiohttp.ClientSession()
+        self._current = await self._open_connection()
+
+    async def _open_connection(self) -> _GeminiLiveConnection:
+        setup = json.loads(json.dumps(self._setup))
+        if self._model in _GEMINI_LIVE_NO_COMPRESSION:
+            setup["setup"].pop("contextWindowCompression", None)
+        try:
+            return await self._open_with(setup)
+        except GeminiLiveSetupError as e:
+            if ("contextWindowCompression" not in setup["setup"]
+                    or not getattr(e, "maybe_compression", False)):
+                raise
+            log.warning(f"Gemini Live: setup refused with context-window compression "
+                        f"({e}); retrying without it")
+            setup["setup"].pop("contextWindowCompression", None)
+            conn = await self._open_with(setup)
+            # Remembered only once the retry has SUCCEEDED. A 1007 can be about
+            # any invalid field; if the retry fails too, compression was not
+            # the problem and must not be switched off for the whole process.
+            log.warning(f"Gemini Live: {self._model} accepted the setup without "
+                        f"compression — not asking for it again")
+            _GEMINI_LIVE_NO_COMPRESSION.add(self._model)
+            return conn
+
+    async def _open_with(self, setup: dict) -> _GeminiLiveConnection:
+        self._serial += 1
+        conn = _GeminiLiveConnection(self._serial)
+        try:
+            # wait_for rather than asyncio.timeout: the project supports 3.10.
+            await asyncio.wait_for(self._handshake(conn, setup), _GEMINI_LIVE_SETUP_TIMEOUT_SEC)
+        except asyncio.TimeoutError:
+            await self._close_ws(conn)
+            raise GeminiLiveSetupError(
+                f"Gemini Live sent no setupComplete within "
+                f"{_GEMINI_LIVE_SETUP_TIMEOUT_SEC:g}s (model {self._model})") from None
+        except BaseException:
+            await self._close_ws(conn)
+            raise
+        conn.dead = False
+        conn.opened_at = self._now()
+        conn.reader = asyncio.create_task(self._read(conn), name=f"gemini-live-read-{conn.serial}")
+        log.info(f"Gemini Live: connection #{conn.serial} ready ({self._model}, "
+                 f"{self._mode} mode)")
+        return conn
+
+    async def _handshake(self, conn: _GeminiLiveConnection, setup: dict) -> None:
+        """Connect, send the setup, and return once the server says setupComplete."""
+        try:
+            conn.ws = await self._http.ws_connect(
+                self._url,
+                headers={"x-goog-api-key": self._api_key},
+                heartbeat=_GEMINI_LIVE_HEARTBEAT_SEC or None,
+                max_msg_size=0,
+            )
+        except aiohttp.WSServerHandshakeError as e:
+            raise GeminiLiveSetupError(self._scrub(
+                f"Gemini Live refused the connection: HTTP {e.status} {e.message}")) from None
+        except aiohttp.ClientError as e:
+            raise GeminiLiveSetupError(self._scrub(
+                f"Gemini Live could not be reached: {type(e).__name__}: {e}")) from None
+        await conn.ws.send_str(json.dumps(setup))
+        while True:
+            msg = await conn.ws.receive()
+            if msg.type in (aiohttp.WSMsgType.TEXT, aiohttp.WSMsgType.BINARY):
+                data = self._parse(msg.data)
+                if data is None:
+                    continue
+                if "setupComplete" in data:
+                    return
+                if "error" in data:
+                    raise GeminiLiveSetupError(self._scrub(
+                        f"Gemini Live refused the session setup: {data['error']}"))
+                log.debug(f"Gemini Live: before setupComplete: {list(data)}")
+                continue
+            if msg.type == aiohttp.WSMsgType.CLOSE:
+                code, reason = msg.data, msg.extra or ""
+            elif msg.type == aiohttp.WSMsgType.ERROR:
+                code, reason = None, repr(msg.data)
+            else:
+                code, reason = None, "the connection closed with no close frame"
+            err = GeminiLiveSetupError(self._scrub(
+                f"Gemini Live refused the session setup: close code {code}, "
+                f"reason {reason or '(none given)'!r}"))
+            low = str(reason).lower()
+            err.maybe_compression = (code == 1007 or "compression" in low
+                                     or "context_window" in low or "contextwindow" in low)
+            raise err
+
+    @staticmethod
+    def _parse(raw) -> dict | None:
+        try:
+            data = json.loads(raw)
+        except (TypeError, ValueError):
+            log.warning(f"Gemini Live: unparseable message ({len(raw or '')} bytes) — ignoring")
+            return None
+        return data if isinstance(data, dict) else None
+
+    async def _read(self, conn: _GeminiLiveConnection) -> None:
+        """Park on one socket and pass whatever arrives to the inbox."""
+        ws = conn.ws
+        try:
+            while True:
+                msg = await ws.receive()
+                if msg.type in (aiohttp.WSMsgType.TEXT, aiohttp.WSMsgType.BINARY):
+                    data = self._parse(msg.data)
+                    if data is not None:
+                        self._inbox.put_nowait(("msg", conn, data))
+                    continue
+                if msg.type == aiohttp.WSMsgType.CLOSE:
+                    conn.close_code, conn.close_reason = msg.data, msg.extra or ""
+                    conn.clean_close = True
+                else:
+                    # No close frame: aiohttp reports EOF as code 1000, which
+                    # would read as a tidy hang-up. It was not one.
+                    conn.close_code = 1006
+                    conn.close_reason = (repr(msg.data) if msg.type == aiohttp.WSMsgType.ERROR
+                                         else repr(ws.exception()) if ws.exception() is not None
+                                         else "no close frame")
+                break
+        except asyncio.CancelledError:
+            return
+        except Exception as e:
+            conn.close_code = conn.close_code or 1006
+            conn.close_reason = repr(e)
+        conn.dead = True
+        self._inbox.put_nowait(("closed", conn, None))
+
+    async def _close_ws(self, conn: _GeminiLiveConnection) -> None:
+        conn.dead = True
+        if conn.reader is not None and not conn.reader.done():
+            conn.reader.cancel()
+            await asyncio.gather(conn.reader, return_exceptions=True)
+        if conn.ws is not None and not conn.ws.closed:
+            try:
+                await asyncio.wait_for(conn.ws.close(), 2.0)
+            except Exception:
+                pass
+
+    def _close_later(self, conn: _GeminiLiveConnection) -> None:
+        task = asyncio.create_task(self._close_ws(conn))
+        self._closers.add(task)
+        task.add_done_callback(self._closers.discard)
+
+    # ── the surface _sarvam_session uses ──────────────────────────────────
+    async def transcribe(self, *, audio: str, encoding: str = "", sample_rate: int = 16000) -> None:
+        if self._closed or self._ended or self._pending_exc is not None:
+            raise self._closed_error()
+        pcm = base64.b64decode(audio)
+        if pcm[:4] == b"RIFF" and len(pcm) >= 44:
+            pcm = pcm[44:]                      # a WAV header, not audio
+        rate = int(sample_rate or 16000)
+        conn = self._current
+        if conn is None or conn.dead or conn.ws is None or conn.ws.closed:
+            if self._replacement is not None or self._replacement_task is not None:
+                self._hold(pcm, rate)
+                return
+            log.warning("Gemini Live: audio offered with no live connection")
+            raise self._closed_error()
+        try:
+            while self._held_audio:
+                held, held_rate = self._held_audio[0]
+                await self._send_audio(conn, held, held_rate)
+                self._held_audio.popleft()
+            self._held_sec = 0.0
+            await self._send_audio(conn, pcm, rate)
+        except (ConnectionError, aiohttp.ClientError, RuntimeError) as e:
+            if self._replacement is not None or self._replacement_task is not None:
+                self._hold(pcm, rate)
+                return
+            log.warning(f"Gemini Live: sending audio on connection #{conn.serial} "
+                        f"failed: {e!r}")
+            raise self._closed_error() from None
+
+    def _hold(self, pcm: bytes, rate: int) -> None:
+        self._held_audio.append((pcm, rate))
+        self._held_sec += len(pcm) / 2 / rate
+        while self._held_sec > _GEMINI_LIVE_HELD_AUDIO_SEC and self._held_audio:
+            old, old_rate = self._held_audio.popleft()
+            self._held_sec -= len(old) / 2 / old_rate
+
+    async def _send_audio(self, conn: _GeminiLiveConnection, pcm: bytes, rate: int) -> None:
+        step = max(2, (rate * _GEMINI_LIVE_CHUNK_MS // 1000) * 2)
+        mime = f"audio/pcm;rate={rate}"
+        for i in range(0, len(pcm), step):
+            chunk = pcm[i:i + step]
+            await conn.ws.send_str(json.dumps({"realtimeInput": {"audio": {
+                "data": base64.b64encode(chunk).decode(), "mimeType": mime}}}))
+        self._audio_since_final += len(pcm) / 2 / rate
+
+    async def _send_stream_end(self, conn: _GeminiLiveConnection) -> None:
+        if conn.ws is None or conn.ws.closed or conn.dead:
+            return
+        try:
+            await conn.ws.send_str(json.dumps({"realtimeInput": {"audioStreamEnd": True}}))
+        except Exception as e:
+            log.debug(f"Gemini Live: audioStreamEnd on #{conn.serial} failed: {e!r}")
+
+    async def flush(self) -> None:
+        """Hand over what has been heard so far.
+
+        Without `flush_signal` (the end of the audio, the default) this also
+        tells the service the stream has ended, lets trailing transcripts
+        arrive for up to the idle window, and then ends iteration cleanly.
+        With `flush_signal=True` — the supervisor's opt-in forced flush during
+        unbroken speech, where Saaras finalises and carries on — it only cuts
+        the buffered text as a final and the session continues.
+        """
+        if self._ended or self._closed:
+            return
+        for conn in self._connections():
+            self._cut(conn, "flush")
+        if self._flush_ends_session and self._flushing_since is None:
+            self._flushing_since = self._now()
+            if self._current is not None:
+                await self._send_stream_end(self._current)
+        self._inbox.put_nowait(("wake", None, None))
+
+    async def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        if not self._ended:
+            for conn in self._connections():
+                self._cut(conn, "close")
+            self._ended = True
+        self._inbox.put_nowait(("wake", None, None))
+        if self._replacement_task is not None:
+            self._replacement_task.cancel()
+            try:
+                await self._replacement_task
+            except BaseException:
+                pass
+            self._replacement_task = None
+        for conn in [self._current, self._replacement, *self._retiring]:
+            if conn is not None:
+                await self._close_ws(conn)
+        if self._closers:
+            await asyncio.gather(*list(self._closers), return_exceptions=True)
+        if self._http is not None:
+            await self._http.close()
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self) -> dict:
+        while True:
+            if self._outbox:
+                return self._outbox.popleft()
+            if self._pending_exc is not None:
+                exc, self._pending_exc = self._pending_exc, None
+                self._ended = True
+                raise exc
+            if self._ended:
+                raise StopAsyncIteration
+            if not self._inbox.empty():
+                await self._handle(*self._inbox.get_nowait())
+                continue
+            now = self._now()
+            await self._run_timers(now)
+            if self._outbox or self._ended or self._pending_exc is not None \
+                    or not self._inbox.empty():
+                continue
+            timeout = self._next_deadline(now)
+            try:
+                if timeout is None:
+                    event = await self._inbox.get()
+                else:
+                    event = await asyncio.wait_for(self._inbox.get(), timeout)
+            except asyncio.TimeoutError:
+                continue
+            await self._handle(*event)
+
+    # ── turning pieces into finals ────────────────────────────────────────
+    def _append(self, conn: _GeminiLiveConnection, piece: str) -> None:
+        conn.buffer += piece
+        conn.last_piece_at = self._now()
+        if not conn.buffer.strip():
+            return
+        if not self._speaking:
+            self._speaking = True
+            self._outbox.append({"type": "events", "data": {"signal_type": "START_SPEECH"}})
+        last = None
+        for last in _GEMINI_LIVE_CUT_RE.finditer(conn.buffer):
+            pass
+        if last is not None:
+            keep = conn.buffer[last.end():]
+            conn.buffer = conn.buffer[:last.end()]
+            self._cut(conn, "punctuation", keep=keep)
+
+    def _cut(self, conn: _GeminiLiveConnection, why: str, keep: str = "") -> None:
+        """Emit `conn`'s buffer as one final, keeping `keep` as the start of the next."""
+        if conn is self._current:
+            # Anything a retiring socket still holds was said before this.
+            for old in self._retiring:
+                if old.buffer.strip():
+                    self._cut(old, "ahead of the new connection")
+        text = conn.buffer.strip()
+        conn.buffer = keep if keep.strip() else ""
+        if text and not any(ch.isalnum() for ch in text):
+            # A stray "." or "।" arriving after an idle cut. Downstream it can be
+            # released on its own after the quiet window and reach the hall as a
+            # caption that is nothing but a mark.
+            log.debug(f"Gemini Live: dropping a punctuation-only piece on "
+                      f"#{conn.serial}: {text!r}")
+            text = ""
+        if text:
+            dur, self._audio_since_final = self._audio_since_final, 0.0
+            log.debug(f"Gemini Live: final on #{conn.serial} ({why}): {text!r}")
+            self._outbox.append({"type": "data", "data": {
+                "transcript": text, "metrics": {"audio_duration": round(dur, 3)}}})
+        if self._speaking and not any(c.buffer.strip() for c in self._connections()):
+            self._speaking = False
+            self._outbox.append({"type": "events", "data": {"signal_type": "END_SPEECH"}})
+
+    # ── events ────────────────────────────────────────────────────────────
+    async def _handle(self, kind: str, conn, payload) -> None:
+        if kind == "msg":
+            self._on_message(conn, payload)
+        elif kind == "closed":
+            await self._on_closed(conn)
+        elif kind == "ready":
+            self._replacement_task = None
+            if self._ended or self._closed:
+                self._close_later(conn)
+            elif conn.dead:
+                # It closed before this event was handled, so its "closed"
+                # event was ignored as belonging to no one. Registering it now
+                # would let a later switch move the audio onto a dead socket.
+                self._next_rotation_try_at = self._now() + _GEMINI_LIVE_ROTATE_RETRY_SEC
+                log.warning(f"Gemini Live: replacement connection #{conn.serial} "
+                            f"closed before it could be used ({conn.describe_close()})")
+                self._close_later(conn)
+            else:
+                self._replacement = conn
+        elif kind == "ready_failed":
+            self._replacement_task = None
+            self._next_rotation_try_at = self._now() + _GEMINI_LIVE_ROTATE_RETRY_SEC
+            log.warning(f"Gemini Live: could not open a replacement connection "
+                        f"({payload}); keeping the current one while it lasts")
+            cur = self._current
+            if cur is not None and cur.dead:
+                self._fail(cur, "its replacement could not be opened")
+
+    def _on_message(self, conn: _GeminiLiveConnection, data: dict) -> None:
+        sc = data.get("serverContent")
+        if isinstance(sc, dict):
+            heard = (sc.get("inputTranscription") or {}).get("text") or ""
+            said = (sc.get("outputTranscription") or {}).get("text") or ""
+            mine, other = (heard, said) if self._mode == "transcribe" else (said, heard)
+            if other:
+                log.debug(f"Gemini Live #{conn.serial} "
+                          f"{'translation' if self._mode == 'transcribe' else 'source'}: {other!r}")
+            if mine:
+                self._append(conn, mine)
+            if sc.get("turnComplete"):
+                self._cut(conn, "turn complete")
+            elif sc.get("generationComplete") and self._mode == "translate":
+                self._cut(conn, "generation complete")
+        if "goAway" in data and conn is self._current:
+            left = _gemini_live_duration((data.get("goAway") or {}).get("timeLeft"))
+            log.info(f"Gemini Live: connection #{conn.serial} will be ended by the "
+                     f"service in {left if left is not None else '?'}s (goAway) — "
+                     f"rotating")
+            now = self._now()
+            self._begin_rotation("goAway", now + max(0.0, (left or 0.0) - _GEMINI_LIVE_GOAWAY_MARGIN_SEC),
+                                 urgent=True)
+        if "error" in data:
+            log.error(f"Gemini Live #{conn.serial} error: {data['error']}")
+        if "sessionResumptionUpdate" in data or "usageMetadata" in data:
+            log.debug(f"Gemini Live #{conn.serial}: {[k for k in data if k != 'serverContent']}")
+
+    async def _on_closed(self, conn: _GeminiLiveConnection) -> None:
+        if conn in self._retiring:
+            self._cut(conn, "retired connection closed")
+            self._retiring.remove(conn)
+            return
+        if conn is self._replacement:
+            log.warning(f"Gemini Live: replacement connection #{conn.serial} closed "
+                        f"before it was used ({conn.describe_close()})")
+            self._replacement = None
+            # Same spacing as a replacement that failed to open. Without it, a
+            # service that accepts the setup and then hangs up (a session or
+            # quota limit) is asked again at once, forever — a tight loop into
+            # a rate limiter, the thing the supervisor's floor exists to stop.
+            self._next_rotation_try_at = self._now() + _GEMINI_LIVE_ROTATE_RETRY_SEC
+            return
+        if conn is not self._current or self._ended:
+            return
+        if self._flushing_since is not None:
+            # We said the audio had ended; the service hanging up is the answer.
+            for c in self._connections():
+                self._cut(c, "closed after flush")
+            self._ended = True
+            return
+        log.warning(f"Gemini Live: connection #{conn.serial} ended unexpectedly — "
+                    f"{conn.describe_close()}")
+        if self._replacement is not None:
+            await self._switch("the current connection ended")
+        elif self._replacement_task is not None:
+            log.info("Gemini Live: holding audio until the replacement is ready")
+        else:
+            self._fail(conn, conn.describe_close())
+
+    def _fail(self, conn: _GeminiLiveConnection, why: str) -> None:
+        """No connection left to carry the audio: end, keeping what was heard."""
+        for c in self._connections():
+            self._cut(c, "connection lost")
+        if conn.clean_close and conn.close_code == 1000:
+            log.warning(f"Gemini Live: the service closed the session ({why})")
+            self._ended = True
+        else:
+            log.error(f"Gemini Live: the speech link is gone ({why})")
+            self._pending_exc = self._closed_error()
+
+    # ── rotation ──────────────────────────────────────────────────────────
+    def _begin_rotation(self, why: str, deadline: float, *, urgent: bool = False) -> None:
+        if self._ended or self._closed or self._flushing_since is not None:
+            return
+        if self._replacement is not None or self._replacement_task is not None:
+            if self._switch_deadline is None or deadline < self._switch_deadline:
+                self._switch_deadline = deadline
+            return
+        if not urgent and self._now() < self._next_rotation_try_at:
+            return
+        self._switch_deadline = deadline
+        log.info(f"Gemini Live: opening a replacement connection ({why})")
+        self._replacement_task = asyncio.create_task(
+            self._open_replacement(), name="gemini-live-replacement")
+
+    async def _open_replacement(self) -> None:
+        try:
+            conn = await self._open_connection()
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            self._inbox.put_nowait(("ready_failed", None, str(e)))
+            return
+        self._inbox.put_nowait(("ready", conn, None))
+
+    def _quiet(self, conn: _GeminiLiveConnection, now: float) -> bool:
+        return (not conn.buffer.strip()
+                and (conn.last_piece_at is None
+                     or now - conn.last_piece_at >= _GEMINI_LIVE_IDLE_CUT_SEC))
+
+    async def _switch(self, why: str) -> None:
+        old, new = self._current, self._replacement
+        self._current, self._replacement, self._switch_deadline = new, None, None
+        now = self._now()
+        if old is not None:
+            self._retiring.append(old)
+            self._cut(old, "rotation")
+            if old.dead:
+                self._retiring.remove(old)
+                self._close_later(old)
+            else:
+                old.retire_at = now + _GEMINI_LIVE_DRAIN_SEC
+                await self._send_stream_end(old)
+        age = f"after {now - old.opened_at:.0f}s" if old is not None else ""
+        log.info(f"Gemini Live: rotated to connection #{new.serial} ({why}); "
+                 f"#{old.serial if old else '?'} retired {age}, draining for "
+                 f"{_GEMINI_LIVE_DRAIN_SEC:.0f}s")
+
+    async def _run_timers(self, now: float) -> None:
+        for conn in self._connections():
+            if conn.buffer and conn.last_piece_at is not None \
+                    and now - conn.last_piece_at >= _GEMINI_LIVE_IDLE_CUT_SEC:
+                self._cut(conn, "idle")
+        for conn in list(self._retiring):
+            if conn.retire_at is not None and now >= conn.retire_at:
+                self._cut(conn, "drained")
+                self._retiring.remove(conn)
+                self._close_later(conn)
+        cur = self._current
+        if self._flushing_since is not None:
+            if now >= self._flush_end_due():
+                for c in self._connections():
+                    self._cut(c, "flush complete")
+                self._ended = True
+            return
+        if cur is None or self._ended:
+            return
+        if (_GEMINI_LIVE_ROTATE_SEC > 0 and not cur.dead
+                and self._replacement is None and self._replacement_task is None
+                and now - cur.opened_at >= _GEMINI_LIVE_ROTATE_SEC):
+            self._begin_rotation(f"connection #{cur.serial} is {now - cur.opened_at:.0f}s old",
+                                 now + _GEMINI_LIVE_ROTATE_GRACE_SEC)
+        if self._replacement is not None:
+            if cur.dead:
+                await self._switch("the current connection ended")
+            elif self._quiet(cur, now):
+                await self._switch("at a quiet moment")
+            elif self._switch_deadline is not None and now >= self._switch_deadline:
+                await self._switch("deadline reached mid-speech")
+
+    def _flush_end_due(self) -> float:
+        """When a flushing session may end: quiet for the idle window, not before
+        FLUSH_MIN, and never later than FLUSH_MAX."""
+        since = self._flushing_since
+        last = max([since] + [c.last_piece_at for c in self._connections()
+                              if c.last_piece_at is not None])
+        quiet_end = max(last + _GEMINI_LIVE_IDLE_CUT_SEC, since + _GEMINI_LIVE_FLUSH_MIN_SEC)
+        return min(quiet_end, since + _GEMINI_LIVE_FLUSH_MAX_SEC)
+
+    def _next_deadline(self, now: float) -> float | None:
+        due: list[float] = []
+        flushing = self._flushing_since is not None
+        for conn in self._connections():
+            if conn.last_piece_at is not None and (conn.buffer or (
+                    not flushing and self._replacement is not None
+                    and conn is self._current)):
+                due.append(conn.last_piece_at + _GEMINI_LIVE_IDLE_CUT_SEC)
+            if conn.retire_at is not None:
+                due.append(conn.retire_at)
+        if flushing:
+            # Rotation and switching are off while flushing (_run_timers returns
+            # before them), so their deadlines must not be offered here: a past
+            # one would make __anext__ spin on a zero timeout until the end.
+            due.append(self._flush_end_due())
+            return max(0.0, min(due) - now)
+        cur = self._current
+        if (cur is not None and not cur.dead and _GEMINI_LIVE_ROTATE_SEC > 0
+                and self._replacement is None and self._replacement_task is None):
+            due.append(max(cur.opened_at + _GEMINI_LIVE_ROTATE_SEC, self._next_rotation_try_at))
+        if self._replacement is not None and self._switch_deadline is not None:
+            due.append(self._switch_deadline)
+        if not due:
+            return None
+        return max(0.0, min(due) - now)
+
+
+class _GeminiLiveConnect:
+    """What `connect(...)` returns: an async context manager yielding the session."""
+
+    def __init__(self, client: "GeminiLiveClient", kwargs: dict):
+        self._client = client
+        self._kwargs = kwargs
+        self._session: GeminiLiveSession | None = None
+
+    async def __aenter__(self) -> GeminiLiveSession:
+        self._session = self._client._new_session(self._kwargs)
+        try:
+            await self._session._start()
+        except BaseException:
+            await self._session.close()
+            raise
+        return self._session
+
+    async def __aexit__(self, *exc_info) -> bool:
+        if self._session is not None:
+            await self._session.close()
+        return False
+
+
+class _GeminiLiveStreamingApi:
+    def __init__(self, client: "GeminiLiveClient"):
+        self._client = client
+
+    def connect(self, **kwargs) -> _GeminiLiveConnect:
+        return _GeminiLiveConnect(self._client, kwargs)
+
+
+class GeminiLiveClient:
+    """A drop-in for `AsyncSarvamAI` as `sarvam_loop(client=...)`, backed by the
+    Gemini Live API.
+
+    `mode="transcribe"` makes the Gujarati the model hears (inputTranscription)
+    the final, and the briefed text translator downstream does the English.
+    `mode="translate"` makes the model's own English (outputTranscription) the
+    final. `brief`/`glossary` left at None are read from glossary.json at each
+    connect, so an edit takes effect on the next session.
+    """
+
+    def __init__(self, api_key: str, *, model: str, mode: str = "transcribe",
+                 url: str | None = None, brief: str | None = None,
+                 glossary: dict | None = None):
+        if mode not in ("transcribe", "translate"):
+            raise ValueError(f"GeminiLiveClient mode must be 'transcribe' or 'translate', not {mode!r}")
+        self._api_key = api_key
+        self.model = model
+        self.mode = mode
+        self.url = url or _GEMINI_LIVE_URL
+        self._brief = brief
+        self._glossary = glossary
+        self.speech_to_text_streaming = _GeminiLiveStreamingApi(self)
+
+    def build_setup(self, kwargs: dict) -> dict:
+        """The setup message for one connection, from the supervisor's connect kwargs."""
+        source = kwargs.get("language_code") or DEFAULT_SOURCE_LANG
+        target = kwargs.get("target_language_code")
+        if not target:
+            log.warning("Gemini Live: no target_language_code in the connect "
+                        "arguments — translating into English")
+            target = "en-IN"
+        if self._brief is None and self._glossary is None:
+            brief, glossary = load_glossary()
+        else:
+            brief, glossary = self._brief or "", self._glossary or {}
+        model = self.model if self.model.startswith("models/") else f"models/{self.model}"
+        setup: dict = {
+            "model": model,
+            "generationConfig": {
+                # The model only speaks; its audio is discarded, its transcripts kept.
+                "responseModalities": ["AUDIO"],
+                "translationConfig": {
+                    "targetLanguageCode": _gemini_live_lang(target, "en"),
+                    "echoTargetLanguage": _GEMINI_LIVE_ECHO_TARGET,
+                },
+            },
+            "inputAudioTranscription": {},
+            "outputAudioTranscription": {},
+            "systemInstruction": {"parts": [{"text": build_gemini_live_instruction(
+                source_lang=source, target_lang=target, brief=brief, glossary=glossary)}]},
+        }
+        if _GEMINI_LIVE_COMPRESSION:
+            setup["contextWindowCompression"] = {"slidingWindow": {}}
+        log.info(f"Gemini Live setup: {self.model}, {self.mode} mode, "
+                 f"{source} → {_gemini_live_lang(target, 'en')}, "
+                 + (f"{len(glossary)} glossary terms" if glossary else "NO glossary"))
+        return {"setup": setup}
+
+    def _new_session(self, kwargs: dict) -> GeminiLiveSession:
+        return GeminiLiveSession(
+            api_key=self._api_key, url=self.url, model=self.model.removeprefix("models/"),
+            mode=self.mode, setup=self.build_setup(kwargs),
+            flush_ends_session=not kwargs.get("flush_signal"),
+        )
+
+
 async def sarvam_loop(audio_gen, broadcaster: Broadcaster, use_pp: bool, stop_event: asyncio.Event,
                       state: dict, sarvam_cfg: dict | None = None, gate_cfg: dict | None = None,
                       client=None, retry_wait=None):
@@ -2645,10 +3515,23 @@ async def sarvam_loop(audio_gen, broadcaster: Broadcaster, use_pp: bool, stop_ev
     virtual clock cannot reach.
     """
     retry_wait = retry_wait or _wait_before_retry
+    # The Sarvam key is still read in Gemini-only mode: if it is there, Mayura
+    # is a rung of the ladder; if not, the ladder is Gemini then source text.
     api_key = os.environ.get("SARVAM_API_KEY", "")
-    if client is None and not api_key:
-        log.error("SARVAM_API_KEY not set")
-        return
+    speech_gemini = SPEECH_SERVICE == "gemini"
+    # Short name for the per-attempt lines; the full one (model, mode) is in
+    # the Speech/Translator line each session logs once.
+    speech = "Gemini Live" if speech_gemini else "Sarvam"
+    if client is None:
+        if speech_gemini and not GEMINI_API_KEY:
+            log.error("CAPTION_SPEECH=gemini but GEMINI_API_KEY not set — "
+                      "nothing can listen, so nothing was started. Add "
+                      "GEMINI_API_KEY to .env (SARVAM_API_KEY is not needed "
+                      "in this mode), or set CAPTION_SPEECH=sarvam.")
+            return
+        if not speech_gemini and not api_key:
+            log.error("SARVAM_API_KEY not set")
+            return
 
     # Everything /api/overlay-status reports about the input side is reset
     # here rather than at the end of the previous run. A carried-over
@@ -2712,7 +3595,13 @@ async def sarvam_loop(audio_gen, broadcaster: Broadcaster, use_pp: bool, stop_ev
              f"hangover {gate_hangover_sec:.2f}s, "
              + (f"keep-alive every {keepalive_sec:.0f}s" if keepalive_sec else "keep-alive off"))
 
-    if client is None:
+    if client is None and speech_gemini:
+        # Looked up at call time. Reconnecting/rotating the Gemini Live
+        # connection without blanking the hall is the adapter's job; the
+        # Sarvam ping-timeout patch below is Sarvam's SDK and does not apply.
+        client = GeminiLiveClient(GEMINI_API_KEY, model=GEMINI_LIVE_MODEL,
+                                  mode=GEMINI_LIVE_MODE)
+    elif client is None:
         from sarvamai import AsyncSarvamAI
         _widen_sarvam_ws_ping_timeout()
         client = AsyncSarvamAI(api_subscription_key=api_key)
@@ -2848,7 +3737,7 @@ async def sarvam_loop(audio_gen, broadcaster: Broadcaster, use_pp: bool, stop_ev
             if last_attempt_at is not None:
                 due_in = last_attempt_at + max(RECONNECT_MIN_INTERVAL_SEC, backoff_sec) - time.time()
                 if due_in > 0:
-                    log.info(f"Next Sarvam connection attempt in {due_in:.1f}s")
+                    log.info(f"Next {speech} connection attempt in {due_in:.1f}s")
                     if await retry_wait(due_in, stop_event):
                         break
                 if stop_event.is_set():
@@ -2866,8 +3755,13 @@ async def sarvam_loop(audio_gen, broadcaster: Broadcaster, use_pp: bool, stop_ev
             connect_kwargs = dict(base_kwargs)
             connect_kwargs["mode"]          = pipe["sarvam_mode"]
             connect_kwargs["language_code"] = pipe["sarvam_lang"]
-            log.info(f"Sarvam connect kwargs (source={source!r} target={target!r}): {connect_kwargs}")
-            log.info(("Re-c" if attempt > 1 else "C") + f"onnecting to Sarvam… (attempt {attempt})")
+            if speech_gemini:
+                # Only for the adapter: Sarvam's SDK may reject a kwarg it
+                # does not know, and its own mode/language pair already
+                # implies the output language.
+                connect_kwargs["target_language_code"] = target
+            log.info(f"{speech} connect kwargs (source={source!r} target={target!r}): {connect_kwargs}")
+            log.info(("Re-c" if attempt > 1 else "C") + f"onnecting to {speech}… (attempt {attempt})")
             reason = "closed"
             try:
                 await _sarvam_session(
@@ -2895,16 +3789,16 @@ async def sarvam_loop(audio_gen, broadcaster: Broadcaster, use_pp: bool, stop_ev
                 # lasted — ~3600 attempts an hour into a rate limiter, which is
                 # the exact failure the floor exists to prevent. What earns a
                 # reset is a session that actually WORKED, handled below.
-                log.info("Sarvam WS closed cleanly — reconnecting")
+                log.info(f"{speech} WS closed cleanly — reconnecting")
                 backoff_sec = _next_backoff(backoff_sec)
             except asyncio.CancelledError:
                 raise
             except _wse.ConnectionClosed as e:
-                log.warning(f"Sarvam WS dropped: {type(e).__name__}: {e}")
+                log.warning(f"{speech} WS dropped: {type(e).__name__}: {e}")
                 reason = "dropped"
                 backoff_sec = _next_backoff(backoff_sec)
             except Exception as e:
-                log.error(f"Sarvam session error: {e!r}", exc_info=True)
+                log.error(f"{speech} session error: {e!r}", exc_info=True)
                 reason = "error"
                 backoff_sec = _next_backoff(backoff_sec)
 
@@ -2985,7 +3879,7 @@ async def sarvam_loop(audio_gen, broadcaster: Broadcaster, use_pp: bool, stop_ev
                 })
             except Exception:
                 pass
-        log.info("Sarvam loop ended")
+        log.info(f"{speech} loop ended")
 
 
 # ── A second translator ──────────────────────────────────────────────────
@@ -3057,6 +3951,56 @@ GEMINI_TIMEOUT_SEC = _env_float("GEMINI_TIMEOUT_SEC", 5.0)
 # How many previously translated lines to offer as context. Enough to keep
 # pronouns and topic consistent; small enough not to cost latency.
 GEMINI_CONTEXT_LINES = int(_env_float("GEMINI_CONTEXT_LINES", 3))
+
+
+def _env_choice(name: str, allowed: tuple[str, ...], default: str) -> str:
+    """Read one closed-set setting, validated where it is read.
+
+    Same rule as CAPTION_TRANSLATOR above, for the same reasons: every reader
+    sees one value, an unrecognised one is logged at ERROR naming what it fell
+    back to, and nothing exits -- a server that refuses to start is invisible
+    behind the mandir's .bat. A function so the typo path can be tested
+    without re-importing the module.
+    """
+    requested = os.environ.get(name, default).strip().lower() or default
+    if requested in allowed:
+        return requested
+    log.error(
+        f"{name}={requested!r} is not one of {list(allowed)} -- almost "
+        f"certainly a typo in .env. Falling back to {default!r}. Fix .env and "
+        f"restart to be sure you are getting what you asked for."
+    )
+    return default
+
+
+# ── Which service does the listening ─────────────────────────────────────
+#
+# Sarvam Saaras is the speech service this tool was built and measured on,
+# and it stays the default. "gemini" is the experimental Gemini-only mode:
+# Gemini Live does the listening through `GeminiLiveClient`, an adapter that
+# presents the same `speech_to_text_streaming.connect()` surface as
+# `AsyncSarvamAI`, so the supervisor, the assembler and the ladder do not
+# change. It lets the tool run with a GEMINI_API_KEY and no SARVAM_API_KEY.
+# UNTESTED on live audio and not yet replay-scored -- see docs/how-it-works.md,
+# "Speech service: Sarvam or Gemini Live".
+SPEECH_SERVICES = ("sarvam", "gemini")
+SPEECH_SERVICE = _env_choice("CAPTION_SPEECH", SPEECH_SERVICES, "sarvam")
+
+# What Gemini Live hands back. "transcribe": Gujarati finals, translated by the
+# briefed text translator on the ladder -- the path measured at 24/24 on
+# terminology, so it is the default. "translate": English finals straight off
+# the speech link, one hop, no separate translate step (like Saaras one-call).
+GEMINI_LIVE_MODES = ("transcribe", "translate")
+GEMINI_LIVE_MODE = _env_choice("GEMINI_LIVE_MODE", GEMINI_LIVE_MODES, "transcribe")
+GEMINI_LIVE_MODEL = (os.environ.get("GEMINI_LIVE_MODEL", "").strip()
+                     or "gemini-3.5-live-translate-preview")
+
+
+def speech_service_label() -> str:
+    """The speech service really in use, as a log line should name it."""
+    if SPEECH_SERVICE == "gemini":
+        return f"Gemini Live {GEMINI_LIVE_MODEL} ({GEMINI_LIVE_MODE})"
+    return "Sarvam"
 
 # The domain brief and the glossary are the two things Mayura cannot take.
 # Both live in a file the mandir can edit without touching code, because the
@@ -3354,8 +4298,8 @@ async def _mayura_translate(session: aiohttp.ClientSession, api_key: str,
         return text
 
 
-def effective_translator(gemini_key: str = "") -> str:
-    """Which rung `translate_line` will actually try first, given the key it has.
+def effective_translator(gemini_key: str = "", sarvam_key: str | None = None) -> str:
+    """Which rung `translate_line` will actually try first, given the keys it has.
 
     Exists so that no log line has to re-derive it. The configured value and the
     reachable one are not the same thing: CAPTION_TRANSLATOR=gemini with an empty
@@ -3363,10 +4307,32 @@ def effective_translator(gemini_key: str = "") -> str:
     attempted the per-line "falling back to Mayura" never prints either. A label
     reading "gemini" over Mayura's captions, with zero fallbacks logged, is the
     exact shape of the bug this whole change set exists to remove.
+
+    Returns "gemini", "sarvam" (Mayura), or "source text" when neither is
+    reachable — Gemini-only mode with no usable Gemini key, or Sarvam chosen
+    with no SARVAM_API_KEY. Naming Mayura there would be the same lie again.
+    `sarvam_key=None` means "read SARVAM_API_KEY from the environment".
     """
     if TRANSLATOR == "gemini" and (gemini_key or GEMINI_API_KEY):
         return "gemini"
-    return "sarvam"
+    if sarvam_key is None:
+        sarvam_key = os.environ.get("SARVAM_API_KEY", "")
+    return "sarvam" if sarvam_key else "source text"
+
+
+# Said once per process, not once per line: with no SARVAM_API_KEY there is no
+# Mayura rung, and that is a configuration fact, not a per-caption event. The
+# old behaviour made a doomed HTTP call per line (latency, then a 401 warning
+# each time) before landing on the source text anyway.
+_NO_MAYURA_RUNG_NOTED = False
+
+
+def _note_no_mayura_rung() -> None:
+    global _NO_MAYURA_RUNG_NOTED
+    if not _NO_MAYURA_RUNG_NOTED:
+        _NO_MAYURA_RUNG_NOTED = True
+        log.info("No SARVAM_API_KEY, so there is no Mayura rung: a line the "
+                 "translator above it cannot answer is shown as the source text")
 
 
 async def translate_line(session: aiohttp.ClientSession, text: str, *,
@@ -3383,6 +4349,9 @@ async def translate_line(session: aiohttp.ClientSession, text: str, *,
     resort is to hand back the source text. Three rungs, and the bottom one
     still puts words on the screen — a blank caption bar in a full hall is
     the one outcome with no recovery.
+
+    With no `sarvam_key` there is no Mayura rung: the ladder is Gemini (if
+    configured) then the source text, and no Mayura request is made.
     """
     if TRANSLATOR == "gemini" and gemini_key:
         out = await _gemini_translate(
@@ -3394,7 +4363,14 @@ async def translate_line(session: aiohttp.ClientSession, text: str, *,
         # A model that answers with a space has not answered.
         if (out or "").strip():
             return out.strip()
-        log.info("Gemini gave no answer — falling back to Mayura for this line")
+        log.info("Gemini gave no answer — falling back to "
+                 + ("Mayura" if sarvam_key else "the source text (no Mayura rung)")
+                 + " for this line")
+    if not sarvam_key:
+        # Gemini-only mode (or a missing key): skip the call that cannot
+        # succeed and go straight to the bottom rung.
+        _note_no_mayura_rung()
+        return text
     out = await _mayura_translate(
         session, sarvam_key, text,
         source_lang=source_lang, target_lang=target_lang, model=mayura_model,
@@ -3409,6 +4385,64 @@ async def translate_line(session: aiohttp.ClientSession, text: str, *,
     # truthy in Python and blank on a screen. Truthiness is the wrong test
     # for "did the hall get words".
     return (out or "").strip() or text
+
+
+def describe_translation_path(pipe: dict, *, sarvam_key: str, brief: str = "",
+                              glossary: dict | None = None) -> tuple[int, str]:
+    """The once-per-session line saying what is REALLY in the path.
+
+    Returns (log level, message). Speech service, then translator — the
+    configured value and the reachable one have come apart before (the switch
+    was set and the pipeline never called the translator at all) and the
+    captions looked plausible throughout, so nothing on screen gave it away.
+
+    With Sarvam listening and a Sarvam key, the strings are the ones SETUP.md
+    tells the mandir PC to look for ("Translator: Gemini <model>, Mayura
+    underneath, N glossary terms") and must stay so. Gemini-only mode
+    prefixes "Speech: Gemini Live <model> (<mode>) · ".
+    """
+    needs_mt = pipe["needs_translation"]
+    gloss = ((f", {len(glossary)} glossary terms" if glossary else ", NO glossary")
+             + (", passage reference loaded" if "published English" in (brief or "") else ""))
+    prefix = (f"Speech: {speech_service_label()} · " if SPEECH_SERVICE == "gemini" else "")
+
+    if SPEECH_SERVICE == "gemini" and pipe["sarvam_mode"] == "translate":
+        terms = (f"{len(glossary)} glossary terms in {GLOSSARY_PATH}" if glossary
+                 else f"NO glossary at {GLOSSARY_PATH} — unbriefed")
+        return logging.INFO, (
+            prefix + "Translator: Gemini Live translates in one hop, glossary in "
+            f"its system instruction ({terms}); text translator not used"
+            + ("; SARVAM_RECORD_SOURCE is on but one hop never produces the "
+               "source text, so none is recorded" if RECORD_SOURCE_TEXT else ""))
+
+    if TRANSLATOR == "sarvam":
+        if not needs_mt:
+            return logging.INFO, prefix + "Translator: Sarvam (Saaras one-call)"
+        if sarvam_key:
+            return logging.INFO, prefix + "Translator: Sarvam (Mayura, two-hop)"
+        return logging.ERROR, (
+            prefix + "Translator: sarvam was requested but there is no "
+            "SARVAM_API_KEY — nothing can translate, so every line will be the "
+            "SOURCE TEXT, untranslated. Set CAPTION_TRANSLATOR=gemini "
+            "(with GEMINI_API_KEY) or add SARVAM_API_KEY, then restart.")
+    if not GEMINI_API_KEY:
+        if sarvam_key:
+            return logging.WARNING, (
+                prefix + f"Translator: {TRANSLATOR} was requested but there is no "
+                "GEMINI_API_KEY — every line will come from Mayura")
+        return logging.ERROR, (
+            prefix + f"Translator: {TRANSLATOR} was requested but there is no "
+            "GEMINI_API_KEY and no SARVAM_API_KEY — every line will be the "
+            "SOURCE TEXT, untranslated")
+    if not needs_mt:
+        return logging.ERROR, (
+            prefix + f"Translator: {TRANSLATOR} was requested but this direction "
+            "needs no separate translate step, so it will NOT be used")
+    if sarvam_key:
+        return logging.INFO, (prefix + f"Translator: Gemini {GEMINI_MODEL}, "
+                              "Mayura underneath" + gloss)
+    return logging.INFO, (prefix + f"Translator: Gemini {GEMINI_MODEL}" + gloss
+                          + ", source text underneath (no SARVAM_API_KEY, so no Mayura)")
 
 
 # The coverage check judges the last three minutes, and only once at least
@@ -3468,18 +4502,31 @@ async def _sarvam_session(client, connect_kwargs: dict, audio_gen,
     pipe        = pipeline or derive_pipeline(source, target)
     saaras_out  = pipe["saaras_output_lang"]
     needs_mt    = pipe["needs_translation"]
-    if mt_session is None or not api_key:
-        # Without a Mayura session we can only do display targets that match
-        # the Saaras output language. Log loudly so the operator sees no-MT
-        # mode in the debug panel.
-        log.error("_sarvam_session: mt_session or api_key missing — Mayura disabled")
+    speech_tag  = "gemini-live" if SPEECH_SERVICE == "gemini" else "sarvam"
+    # Translation is off only when there is genuinely nothing to translate
+    # with. It used to be off whenever the SARVAM key was missing, which in
+    # Gemini-only mode would have switched off Gemini too and put untranslated
+    # Gujarati on the hall's screen with every other log line looking healthy.
+    gemini_usable = TRANSLATOR == "gemini" and bool(GEMINI_API_KEY)
+    if mt_session is None or not (api_key or gemini_usable):
+        # Without a translator we can only do display targets that match the
+        # speech link's output language; every other target gets the source
+        # text (the bottom rung). Log loudly so the operator sees it.
+        log.error("_sarvam_session: no translator reachable ("
+                  + ("no HTTP session" if mt_session is None else
+                     "no SARVAM_API_KEY for Mayura, and Gemini is "
+                     + ("not the chosen translator" if TRANSLATOR != "gemini"
+                        else "missing GEMINI_API_KEY"))
+                  + ") — translation disabled, any line needing it shows the source text")
         mt_disabled = True
     else:
         mt_disabled = False
 
     async with client.speech_to_text_streaming.connect(**connect_kwargs) as ws:
-        log.info(f"Sarvam connected (source={source} → target={target}, "
-                 f"saaras_out={saaras_out}, mayura={'on' if needs_mt and not mt_disabled else 'off'}). Listening…")
+        log.info(f"{'Gemini Live' if speech_tag == 'gemini-live' else 'Sarvam'} connected "
+                 f"(source={source} → target={target}, "
+                 f"saaras_out={saaras_out}, "
+                 f"translate={effective_translator(GEMINI_API_KEY, api_key) if needs_mt and not mt_disabled else 'off'}). Listening…")
         # Stash live ws for the flip handler.
         if state is not None:
             state["sarvam_ws"] = ws
@@ -3499,19 +4546,9 @@ async def _sarvam_session(client, connect_kwargs: dict, audio_gen,
         # asked for. The two came apart once already — the switch was set and
         # the pipeline never called the translator at all — and the captions
         # looked plausible throughout, so nothing on screen gave it away.
-        if TRANSLATOR == "sarvam":
-            log.info("Translator: Sarvam"
-                     + (" (Mayura, two-hop)" if needs_mt else " (Saaras one-call)"))
-        elif not GEMINI_API_KEY:
-            log.warning(f"Translator: {TRANSLATOR} was requested but there is no "
-                        "GEMINI_API_KEY — every line will come from Mayura")
-        elif not needs_mt:
-            log.error(f"Translator: {TRANSLATOR} was requested but this direction "
-                      "needs no separate translate step, so it will NOT be used")
-        else:
-            log.info(f"Translator: Gemini {GEMINI_MODEL}, Mayura underneath"
-                     + (f", {len(glossary)} glossary terms" if glossary else ", NO glossary")
-                     + (", passage reference loaded" if "published English" in brief else ""))
+        level, path_line = describe_translation_path(
+            pipe, sarvam_key=api_key, brief=brief, glossary=glossary)
+        log.log(level, path_line)
         # The last few English lines, offered to the model for continuity of
         # pronouns and topic. Display target only.
         recent_lines: list[str] = []
@@ -3599,7 +4636,7 @@ async def _sarvam_session(client, connect_kwargs: dict, audio_gen,
                 # read as the briefed translator not being in the path at all
                 # -- during a katha. A label is not evidence, and this one
                 # was actively misleading.
-                log.info(f"translate fan-out ({effective_translator(GEMINI_API_KEY)}) "
+                log.info(f"translate fan-out ({effective_translator(GEMINI_API_KEY, api_key)}) "
                          f"→ {sorted(wanted)} in {mt_ms:.0f}ms total")
             elif wanted:
                 # No Mayura available — substitute source text so
@@ -4045,26 +5082,26 @@ async def _sarvam_session(client, connect_kwargs: dict, audio_gen,
                         if ready:
                             _hand_off(ready)
                     else:
-                        log.info(f"sarvam: empty data msg — inner={inner}")
+                        log.info(f"{speech_tag}: empty data msg — inner={inner}")
                 elif envelope == "events":
                     sig = inner.get("signal_type") or inner.get("event_type") or "?"
                     msg_counts[f"event:{sig}"] = msg_counts.get(f"event:{sig}", 0) + 1
                     if sig == "START_SPEECH":
-                        log.info("sarvam: VAD start")
+                        log.info(f"{speech_tag}: VAD start")
                         speech["in_progress"] = True
                         speech["last_cut"] = time.time()
                         await broadcaster.send({"type": "partial", "text": "…"})
                     elif sig == "END_SPEECH":
-                        log.info("sarvam: VAD end")
+                        log.info(f"{speech_tag}: VAD end")
                         speech["in_progress"] = False
                         await broadcaster.send({"type": "partial", "text": ""})
                     else:
-                        log.info(f"sarvam: event signal_type={sig!r} inner={inner}")
+                        log.info(f"{speech_tag}: event signal_type={sig!r} inner={inner}")
                 elif envelope == "error":
-                    log.error(f"sarvam ERROR: {d}")
+                    log.error(f"{speech_tag} ERROR: {d}")
                 else:
                     msg_counts[envelope] = msg_counts.get(envelope, 0) + 1
-                    log.info(f"sarvam: unknown envelope={envelope!r} d={d}")
+                    log.info(f"{speech_tag}: unknown envelope={envelope!r} d={d}")
         finally:
             # Say the last words of the katha. A session that ends while a
             # sentence is still being assembled must not swallow it.
@@ -4103,9 +5140,9 @@ async def _sarvam_session(client, connect_kwargs: dict, audio_gen,
 
         if msg_counts:
             summary = ", ".join(f"{k}={v}" for k, v in sorted(msg_counts.items()))
-            log.info(f"sarvam session summary: {summary}")
+            log.info(f"{speech_tag} session summary: {summary}")
         else:
-            log.warning("sarvam session summary: NO messages received from Sarvam")
+            log.warning(f"{speech_tag} session summary: NO messages received from the speech service")
 
 
 # ── HTTP handlers ─────────────────────────────────────────────────────────────
@@ -6074,6 +7111,10 @@ async def main(args):
     log.info(f"Overlay      → http://localhost:{args.port}/?overlay=1")
     log.info(f"Open in browser, choose audio source, click Start")
     log.info(f"─────────────────────────────────────────")
+    # Which service will listen, said before anyone presses Start. The
+    # Translator: line (what is really in the path) comes at each capture.
+    log.info(f"Speech service: {speech_service_label()}"
+             + (" — EXPERIMENTAL, untested on live audio" if SPEECH_SERVICE == "gemini" else ""))
     if args.propresenter:
         log.info(f"ProPresenter push: {PP_HOST}:{PP_PORT}")
     n_feeds = len(feed_registry.feeds)

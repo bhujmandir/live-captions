@@ -34,9 +34,10 @@ and about twenty minutes the first time.
 
 ## What you need before you start
 
-**A Sarvam AI account and API key.** This does the listening. It is not optional — Sarvam
-transcribes the speech in every configuration. Around £8 for a 28-hour event.
-<https://dashboard.sarvam.ai>
+**A Sarvam AI account and API key.** This does the listening, and it is the speech service
+this tool was built and proven on. Around £8 for a 28-hour event. An experimental
+[Gemini-only mode](#experimental-gemini-only-no-sarvam-key) can run without it; it has not been
+tested on live audio. <https://dashboard.sarvam.ai>
 
 **A Google Gemini API key, on the paid tier.** This does the translating, and it is what
 makes the captions good rather than passable. Around £2.50 for a 28-hour event.
@@ -55,6 +56,34 @@ second screen. See [Getting the captions on screen](#getting-the-captions-on-scr
 
 You do **not** need a Gemini key to try it out. Without one the tool uses Sarvam's own
 translator and still works — just less well. See the comparison below.
+
+### Experimental: Gemini only, no Sarvam key
+
+> ⚠️ **UNTESTED on live audio, and not yet scored on a replay.** Everything above was measured
+> with Sarvam listening. This mode has only been exercised by the automated tests, against a
+> fake speech service. Replay a real recording through it (`tools/replay_audio.py`) and read
+> the result against the published translation before it goes anywhere near a hall.
+
+Set `CAPTION_SPEECH=gemini` in `.env` and the tool runs with only a `GEMINI_API_KEY`: Gemini
+Live does the listening instead of Sarvam. `SARVAM_API_KEY` can be left empty. Two modes,
+chosen with `GEMINI_LIVE_MODE`:
+
+- **`transcribe`** (the default). Gemini Live writes down the Gujarati; the briefed Gemini
+  translator then turns it into English, exactly as on the default setup. This keeps the path
+  that scored 24 out of 24 on terminology.
+- **`translate`**. Gemini Live hands back English directly, in one step, with the glossary in
+  its instructions. Fewer moving parts, but this is not the path that was scored.
+
+Without a Sarvam key there is no Mayura underneath: if Gemini cannot translate a line, the
+original Gujarati goes up instead. Still never a blank caption.
+
+**Cost.** Roughly **US$0.037 per minute of audio** for the default live model
+(`gemini-3.5-live-translate-preview`) — about **US$62 for a 28-hour event**, an estimate, not a
+measured bill. In `transcribe` mode the text translator is on top of that (around £2.50).
+
+**The Gemini free tier is unsuitable** — its rate limits are the wrong shape for live captions
+(see the warning above), and on the free tier Google may use what you send to improve its
+products. For a recording of a katha, use a paid (Tier 1 or above) key.
 
 ---
 
@@ -189,8 +218,9 @@ The scripts report honestly: a refused or failed request prints **FAILED**, not 
 
 ## Choosing your translator: Gemini or Mayura
 
-**Sarvam always does the listening.** The choice here is only about who turns the Gujarati
-into English.
+**Sarvam does the listening** (unless you have switched on the experimental
+[Gemini-only mode](#experimental-gemini-only-no-sarvam-key)). The choice here is only about who
+turns the Gujarati into English.
 
 | | Terminology correct | Speed | Needs |
 |---|---|---|---|
@@ -224,7 +254,8 @@ through the tool:
 | "then Start the details" | "he should begin the details" |
 
 **Nothing ever returns an empty caption.** If Gemini times out, is blocked, or errors, Mayura
-answers instead. If Mayura fails, the original text goes up. A blank caption bar in a full
+answers instead. If Mayura fails — or there is no Sarvam key, so no Mayura — the original
+text goes up. A blank caption bar in a full
 hall is the one outcome with no recovery, so the tool is built never to produce one — it will
 show you a worse caption rather than none.
 
@@ -377,9 +408,12 @@ All in `.env`. Copy `.env.template` to get started; every line there is commente
 
 | Setting | Default | What it does |
 |---|---|---|
-| `SARVAM_API_KEY` | — | Required. Does the listening. |
+| `SARVAM_API_KEY` | — | Required unless `CAPTION_SPEECH=gemini`. Does the listening, and is what Mayura runs on. |
+| `CAPTION_SPEECH` | `sarvam` | Who listens: `sarvam` or `gemini` (experimental, [untested live](#experimental-gemini-only-no-sarvam-key)). Anything else logs an ERROR and uses `sarvam`. |
+| `GEMINI_LIVE_MODE` | `transcribe` | Only with `CAPTION_SPEECH=gemini`. `transcribe` (Gujarati, then the translator) or `translate` (English in one step). |
+| `GEMINI_LIVE_MODEL` | `gemini-3.5-live-translate-preview` | Only with `CAPTION_SPEECH=gemini`. The Gemini Live model that listens. |
 | `CAPTION_TRANSLATOR` | `gemini` | `gemini` or `sarvam` (= Mayura). See the warning above. |
-| `GEMINI_API_KEY` | — | Required if you chose `gemini`. |
+| `GEMINI_API_KEY` | — | Required if you chose `gemini`, or `CAPTION_SPEECH=gemini`. |
 | `GEMINI_MODEL` | `gemini-3.1-flash-lite` | `gemini-2.5-flash` no longer exists and returns 404. |
 | `GEMINI_TIMEOUT_SEC` | `5.0` | Past this, Mayura answers instead. 2.5s was tried and cut healthy calls short. |
 | `GEMINI_CONTEXT_LINES` | `3` | How many previous lines the translator sees, for pronouns and topic. |

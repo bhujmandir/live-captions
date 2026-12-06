@@ -98,6 +98,12 @@ def documented_defaults(monkeypatch):
         # this pin costs is covered elsewhere rather than left untested.
         ("TRANSLATOR",            "sarvam"),
         ("GEMINI_API_KEY",        ""),
+        # Sarvam listens unless a test is about Gemini-only mode. A developer
+        # .env with CAPTION_SPEECH=gemini must not change what this suite
+        # describes — derive_pipeline and the supervisor both read it.
+        ("SPEECH_SERVICE",        "sarvam"),
+        ("GEMINI_LIVE_MODE",      "transcribe"),
+        ("GEMINI_LIVE_MODEL",     "gemini-3.5-live-translate-preview"),
     ]:
         assert hasattr(live_captions, name), f"{name} no longer exists — update this fixture"
         monkeypatch.setattr(live_captions, name, value)

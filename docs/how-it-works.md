@@ -519,9 +519,12 @@ still puts words on the screen:
 
 1. **Gemini** — the default since 2026-09-01, on measured evidence. Carries
    the brief, the glossary and the last few lines as context.
-2. **Mayura**, always available, and the fallback whenever Gemini returns
-   nothing (timeout, safety block, HTTP error, empty candidate).
-3. **The source text**, which is what Mayura itself falls back to.
+2. **Mayura**, available whenever there is a `SARVAM_API_KEY`, and the
+   fallback whenever Gemini returns nothing (timeout, safety block, HTTP
+   error, empty candidate). With no Sarvam key (Gemini-only mode, below)
+   this rung does not exist and no request is made for it.
+3. **The source text**, which is what Mayura itself falls back to — and what
+   `translate_line` returns at its own door when every rung above is empty.
 
 **Choosing an external translator changes the pipeline, not just the call.**
 Saaras's one-call shortcut translates as it transcribes, so the source text
@@ -659,6 +662,118 @@ a minute, which is exactly the free tier's per-minute cap; a six-minute
 replay already hit one 429. Live use needs Tier 1. Cost is not the obstacle
 — ~£2.50 for a 28-hour katha, measured from real token counts, against ~£8
 for the speech-to-text already being paid for.
+
+### Speech service: Sarvam or Gemini Live
+
+⚠️ **Experimental, and nothing below has been proven on live audio.** Sarvam
+stays the default; everything measured elsewhere in this document was measured
+with Sarvam listening.
+
+`CAPTION_SPEECH=gemini` lets the tool run with only a `GEMINI_API_KEY`. It is
+validated at read like `CAPTION_TRANSLATOR` (an unknown value logs an ERROR
+and falls back to `sarvam`; never a hard exit, for the same `.bat` reason).
+
+| Env var | Default | What it does |
+|---|---|---|
+| `CAPTION_SPEECH` | `sarvam` | `sarvam` or `gemini` — which service listens. |
+| `GEMINI_LIVE_MODE` | `transcribe` | `transcribe` or `translate`, validated the same way. |
+| `GEMINI_LIVE_MODEL` | `gemini-3.5-live-translate-preview` | The Gemini Live model. |
+
+**The seam is the `client=` adapter, nothing else.** `GeminiLiveClient`
+presents the same `speech_to_text_streaming.connect(**kwargs)` surface as
+`AsyncSarvamAI` and yields a session shaped like Sarvam's — the same `data` /
+`events` envelopes, the same `transcribe()` / `flush()`. So `sarvam_loop`,
+`_sarvam_session`, the silence gate, the keep-alive, the sentence assembler,
+the ladder and the fan-out are all unchanged; the supervisor only chooses
+which client to build (and skips `_widen_sarvam_ws_ping_timeout`, which
+patches Sarvam's SDK). `connect()` is given the usual Sarvam kwargs plus
+`target_language_code`, added only for the adapter because Sarvam's SDK may
+reject a kwarg it does not know. `state["sarvam_ws"]` keeps its name; it holds
+whichever speech link is live, and the direction flip closes it the same way.
+
+**Two modes, two pipeline shapes** (`derive_pipeline`):
+
+- **`transcribe`** — the default. Finals are the Gujarati source; the pipeline
+  is two-hop (`needs_translation` true) and the briefed text translator makes
+  the English. This keeps the path measured at 24/24 on terminology, with the
+  speech service being the only thing that changed.
+- **`translate`** — finals arrive already in the target language; one hop,
+  like Saaras one-call (`sarvam_mode` "translate", `saaras_output_lang` =
+  target, nothing left to translate). The glossary reaches the model through
+  the adapter's system instruction rather than per line. The source text never
+  exists, so `SARVAM_RECORD_SOURCE` cannot be honoured (the startup line says
+  so) and the reference-repairs-mishearings trick in the brief works only as
+  far as the adapter passes it on.
+
+**The ladder in Gemini-only mode is Gemini, then the source text.** With no
+`SARVAM_API_KEY` there is no Mayura rung, and `translate_line` does not make
+the doomed request — it used to, once per line, with an empty key: latency,
+then a 401 warning, then the source text anyway. It now logs once per process
+that there is no Mayura rung and goes straight to the bottom. The door still
+never returns nothing.
+
+**A fault this mode would have shipped with.** `_sarvam_session` switched off
+*all* translation whenever the Sarvam key was missing — Gemini included. In
+Gemini-only `transcribe` mode that would have put untranslated Gujarati on the
+hall's screen, on time, with every other log line healthy. Translation is now
+off only when there is genuinely no translator: no HTTP session, or no Sarvam
+key **and** no usable Gemini (`CAPTION_TRANSLATOR=gemini` with a key).
+`CAPTION_SPEECH=gemini` with `CAPTION_TRANSLATOR=sarvam` and no Sarvam key is
+exactly that case, and is logged at ERROR as source-text captions.
+
+**What the logs say.** Each session logs one line naming what is really in the
+path, e.g. `Speech: Gemini Live gemini-3.5-live-translate-preview (transcribe)
+· Translator: Gemini gemini-3.1-flash-lite, N glossary terms, source text
+underneath (no SARVAM_API_KEY, so no Mayura)`, or for `translate` mode
+`… Translator: Gemini Live translates in one hop, glossary in its system
+instruction (…); text translator not used`. With Sarvam listening the line is
+unchanged — `SETUP.md` tells the mandir PC to look for it. The per-attempt
+lines (`Connecting to …`, `… WS dropped`) and the protocol lines
+(`gemini-live: VAD start`) name the service in use. `effective_translator`
+can now answer `source text`, so the fan-out label never names Mayura when
+there is no Mayura. The server banner names the speech service at startup.
+
+**Connection rotation is the adapter's job.** Gemini Live connections have a
+limited lifetime (Google documents session and connection limits), so over a
+28-hour katha they must be replaced routinely — something Sarvam never needed. If every rotation surfaced
+to `sarvam_loop` as a closed socket, the supervisor would do what it does for
+any drop — announce `disconnected` and send `clear` — and the hall would be
+blanked on a schedule. So the adapter must rotate underneath one `connect()`
+and keep the session the supervisor holds alive; only a real fault should
+reach the supervisor.
+
+**What has not been proven:**
+
+- **Nothing has run on live audio**, and nothing has been scored on a replay:
+  not latency, not where finals are cut (Saaras's 0.5 s VAD is decision 3's
+  whole reason; Gemini Live's endpointing is unmeasured), not terminology in
+  either mode, not the `translate` mode's glossary uptake.
+- **The adapter is tested against a fake, not the service.**
+  `tests/test_gemini_live.py` drives `GeminiLiveClient` against a local fake
+  Live API server — setup, audio, cutting transcripts into finals, rotation,
+  drops — and `tests/test_speech_service.py` drives the supervisor with a fake
+  client. Both prove the code does what the fake expects; neither proves Gemini
+  Live behaves like the fake. Unverified against the real service: that it
+  accepts the key as an `x-goog-api-key` header (the docs show `?key=`; the
+  header is what Google's SDK sends, and keeps the key out of URLs), that it
+  accepts context-window compression on this model, whether it sends
+  `turnComplete` at all, and the close codes the error paths match on.
+- **`translate` mode has no ladder.** The model's English *is* the final, so a
+  sentence it returns no output transcript for — a Sanskrit shloka, a burst of
+  mixed language — puts nothing on screen. That is against the rule that a
+  worse caption beats none, and is the strongest reason `transcribe` is the
+  default.
+- **Rotation without a blank** is the adapter's claim to prove, on a long
+  replay. Nothing in this repo has watched it happen against the real
+  service, and a word spoken across the switch may be lost (there is no audio
+  overlap, to avoid duplicates).
+- **The keep-alive, the lag watchdog, force-flush and the coverage check**
+  were tuned against Saaras. Whether their thresholds mean anything against
+  Gemini Live is unknown.
+- **Cost** — ~US$0.037 per minute of audio for the default live model,
+  ≈ US$62 for 28 hours — is an estimate from published pricing, not a bill.
+- **The free tier is unsuitable** (rate limits, and free-tier data may be
+  used by Google to improve its products). A paid key is assumed throughout.
 
 ### Connection state
 
@@ -936,7 +1051,9 @@ rules hold it together:
 
 - **Two seams, both for the same reason.** `sarvam_loop(..., client=...)`
   takes the speech-service client: production never passes one and gets the
-  real `AsyncSarvamAI` built from `SARVAM_API_KEY`; a test passes a fake.
+  real `AsyncSarvamAI` built from `SARVAM_API_KEY` (or, with
+  `CAPTION_SPEECH=gemini`, a `GeminiLiveClient` built from `GEMINI_API_KEY`);
+  a test passes a fake.
   `sarvam_loop(..., retry_wait=...)` takes the hold between connection
   attempts, which is the one wait here that runs on the event loop's clock
   rather than on `time.time()` — see below. Audio and the broadcaster were
