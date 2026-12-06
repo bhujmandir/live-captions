@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useStore } from "@/store";
-import { api, apiErrorMessage } from "@/api";
+import { api, apiErrorMessage, singleFlight } from "@/api";
 import { copyText } from "@/desktop";
 import { engineOrigin } from "@/engine-origin";
 import { useShell } from "@/shell/app-state";
@@ -113,9 +113,10 @@ export function ProfileBar() {
   // convenience here, and the server being gone is said far louder elsewhere.
   useEffect(() => {
     let cancelled = false;
+    const fetchStatus = singleFlight(() => api.overlayStatus());
     const poll = () => {
-      api.overlayStatus()
-        .then((st) => { if (!cancelled) setSurfaces(Array.isArray(st.surfaces) ? st.surfaces : []); })
+      fetchStatus()
+        .then((st) => { if (st && !cancelled) setSurfaces(Array.isArray(st.surfaces) ? st.surfaces : []); })
         .catch(() => { /* silent by design */ });
     };
     poll();
@@ -478,7 +479,7 @@ export function ProfileBar() {
               if (dialog?.kind === "switch") openProfile(dialog.to.name, dialog.to.settings, "load");
               setDialog(null);
             }}>Discard changes</Button>
-            <Button variant="secondary" onClick={() => setDialog(null)} autoFocus>Cancel</Button>
+            <Button variant="secondary" onClick={() => setDialog(null)} autoFocus data-autofocus>Cancel</Button>
             <Button variant="primary" disabled={busy} onClick={async () => {
               const to = dialog?.kind === "switch" ? dialog.to : null;
               if (await save() && to) {
@@ -562,7 +563,7 @@ function NameDialog({
         </DialogHeader>
         <div className="grid gap-1.5">
           <Input
-            autoFocus
+            autoFocus data-autofocus
             value={typed}
             placeholder="e.g. side screen"
             onChange={(e) => setTyped(e.target.value)}

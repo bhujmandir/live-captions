@@ -57,6 +57,12 @@ export function SnapGuides({ snaps, stageScale, stageW, stageH }: Props) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [snaps]);
 
+  // Fade timers must not outlive the stage (leaving Appearance mid-drag).
+  useEffect(() => {
+    const timers = timersRef.current;
+    return () => { timers.forEach(clearTimeout); timers.clear(); };
+  }, []);
+
   return (
     <div style={{
       position: "absolute",

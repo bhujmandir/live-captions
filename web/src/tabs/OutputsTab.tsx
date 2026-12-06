@@ -164,7 +164,7 @@ function FeedEditDialog({ initial, onClose }: { initial: Partial<Feed>; onClose:
         </DialogHeader>
         <form className="grid gap-4" onSubmit={(e) => { e.preventDefault(); save(); }}>
           <Field id="feed-label" label="Name">
-            <Input id="feed-label" value={label} onChange={(e) => setLabel(e.target.value)} placeholder="Main channel" autoFocus />
+            <Input id="feed-label" value={label} onChange={(e) => setLabel(e.target.value)} placeholder="Main channel" autoFocus data-autofocus />
           </Field>
           <Field id="feed-key" label="Stream key" error={!initial.id && error ? error : null}
             hint={initial.stream_key_tail ? `Leave empty to keep the key ending ${initial.stream_key_tail}.` : undefined}>

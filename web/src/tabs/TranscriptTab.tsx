@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { useStore } from "@/store";
-import { api } from "@/api";
+import { api, singleFlight } from "@/api";
 import { Button } from "@/components/ui/button";
 import { EmptyState, Notice, Skeleton } from "@/components/ui/misc";
 import { ConfirmDialog } from "@/components/ui/confirm";
@@ -66,10 +66,12 @@ export function TranscriptTab() {
   // keep up. Stops as soon as the session ends.
   useEffect(() => {
     if (!running) return;
+    let cancelled = false;
+    const fetchList = singleFlight(() => api.listSessions());
     const id = setInterval(() => {
-      api.listSessions().then((d) => setSessions(d.sessions || [])).catch(() => {});
+      fetchList().then((d) => { if (d && !cancelled) setSessions(d.sessions || []); }).catch(() => {});
     }, 5000);
-    return () => clearInterval(id);
+    return () => { cancelled = true; clearInterval(id); };
   }, [running]);
 
   // Whenever the selection changes to a past session, fetch its

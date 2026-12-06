@@ -65,6 +65,31 @@ for a machine with no screen. The design and every interface between the parts a
 - **Fixed: the first Undo on the Appearance page did nothing.** History recorded the state
   after each change instead of before it. Undo now takes one press, Redo exists, and neither
   moves the language pair.
+- **Fixed: the operator page could stop taking clicks.** Switching profile with unsaved
+  changes opened a dialog from a menu, and when it closed the whole page ignored every click
+  until a restart. Two copies of Radix's layer code were bundled (dialog and tooltip on one,
+  the new menu and popover on another); each kept its own idea of `<body>`'s pointer-events
+  and the dialog restored the menu's `none`. Every Radix package now resolves one copy, a test
+  fails the build if a second appears (`web/src/deps.test.ts`), and a guard clears a stuck
+  `<body>` if nothing is open. The same dialogs also focused **Discard** rather than Cancel, so
+  Enter threw edits away; the safe button now has focus, as it does in "Stop captions?".
+- **Long-run limits, from a leak review and a 7,000-caption soak:**
+  - The overlay's 5 s status report is one request at a time with a 4 s timeout, so a server that
+    accepts connections and never answers no longer collects a queue of them. The operator
+    page's polls are the same, and its GETs give up after 20 s.
+  - The WebSocket is one per page however often it is opened; a replaced socket cannot deliver
+    or reconnect.
+  - The engine reads at most 64 KB of an overlay report and keeps only small values of its
+    `state`; a report that is not a JSON object is a 200 that says so, not a 500.
+  - Audio uploads are capped at 2 GB, leave nothing behind when cut off, and only the newest 10
+    are kept.
+  - A sent-audio record grew for the life of a Sarvam connection when the coverage check was
+    off; it is trimmed to its window regardless.
+  - Under the desktop app the engine's console (`engine-console.log`, never rotated) keeps
+    warnings and errors only; everything is still in the rotating `live-captions.log`. That
+    file had also been a second, unrotated copy of every caption.
+  - `overlay-gate-console.log` moves to `.prev` past 2 MB, and the shell no longer logs
+    "staying on port …" every 5 s.
 - **Fixed: a long computer name crashed the engine at start.** The mDNS advert used the
   hostname in a name that zeroconf caps at 63 bytes, and its refusal escaped the server. The
   name is now shortened (with a hash, so it stays unique), and any failure of the advert is a

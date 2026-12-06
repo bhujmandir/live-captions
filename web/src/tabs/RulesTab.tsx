@@ -138,7 +138,7 @@ function RuleEditDialog({ initial, onClose }: { initial: Partial<Rule>; onClose:
         <form className="grid gap-4" onSubmit={(e) => { e.preventDefault(); save(); }}>
           <Field id="rule-pat" label="Match" error={error}>
             <Input id="rule-pat" value={pattern} onChange={(e) => { setPattern(e.target.value); setError(null); }}
-              placeholder="story" className="font-mono text-[13px]" autoFocus />
+              placeholder="story" className="font-mono text-[13px]" autoFocus data-autofocus />
           </Field>
           <Field id="rule-rep" label="Replace with">
             <Input id="rule-rep" value={exclusion ? "…" : replacement} onChange={(e) => setReplacement(e.target.value)}

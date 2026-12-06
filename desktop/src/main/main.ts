@@ -325,6 +325,8 @@ let moving = false;
 let fallbackNoticeFor: number | null = null;
 let lastAutoMoveAt = 0;
 let holderSeen: { at: number; found: HolderResult; legacy: boolean } | null = null;
+/** The last "staying on the fallback port" state logged, so it is said once. */
+let stayingSaid = "";
 const PORT_WATCH_MS = 5_000;
 /** PowerShell takes a second or more; on Windows the holder is looked up again at most this often. */
 const HOLDER_REFRESH_MS = process.platform === "win32" ? 30_000 : 0;
@@ -393,7 +395,12 @@ async function lookNow(fresh: boolean): Promise<void> {
         log.info(`shell: port ${preferred} is free and captions are off; moving back from ${actual}`);
         void moveEngine(`port ${preferred} became free`, "auto");
       } else if (capturing !== false) {
-        log.info(`shell: port ${preferred} is free, but captions are ${capturing ? "on" : "unknown"}; staying on ${actual} until asked`);
+        // This runs every few seconds: say it once per state, not per tick.
+        const said = `${preferred}:${actual}:${capturing}`;
+        if (said !== stayingSaid) {
+          stayingSaid = said;
+          log.info(`shell: port ${preferred} is free, but captions are ${capturing ? "on" : "unknown"}; staying on ${actual} until asked`);
+        }
       }
       return;
     }

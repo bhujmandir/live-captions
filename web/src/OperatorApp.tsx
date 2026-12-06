@@ -5,6 +5,7 @@ import "@fontsource-variable/jetbrains-mono";
 import { useStore } from "@/store";
 import { connectWs } from "@/api";
 import { startTheme, applyAccentShades } from "@/theme";
+import { startPointerGuard } from "@/lib/pointer-guard";
 import { Sidebar } from "@/shell/Sidebar";
 import { StatusStrip } from "@/shell/StatusStrip";
 import { PortBanner } from "@/shell/PortBanner";
@@ -36,7 +37,8 @@ export default function OperatorApp() {
     if (section) useShell.getState().setPrefsSection(section);
     connectWs();
     loadInfo();
-    return stopTheme;
+    const stopGuard = startPointerGuard();
+    return () => { stopTheme(); stopGuard(); };
   }, [loadInfo]);
 
   useSurfacePoll();

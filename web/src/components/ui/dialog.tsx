@@ -23,7 +23,7 @@ DialogOverlay.displayName = DialogPrimitive.Overlay.displayName;
 export const DialogContent = React.forwardRef<
   React.ElementRef<typeof DialogPrimitive.Content>,
   React.ComponentPropsWithoutRef<typeof DialogPrimitive.Content> & { hideClose?: boolean }
->(({ className, children, hideClose, ...props }, ref) => (
+>(({ className, children, hideClose, onOpenAutoFocus, ...props }, ref) => (
   <DialogPortal>
     <DialogOverlay />
     <div className="fixed inset-0 z-50 grid place-items-center p-6 pointer-events-none">
@@ -35,6 +35,17 @@ export const DialogContent = React.forwardRef<
           "focus:outline-none",
           className,
         )}
+        // Radix focuses the first focusable element on open, after React's
+        // autoFocus has run, so `autoFocus` alone loses. A dialog marks its
+        // safe default (Cancel) with data-autofocus; without one, Radix's
+        // default stands. Enter must never mean "discard" by accident.
+        onOpenAutoFocus={(e) => {
+          onOpenAutoFocus?.(e);
+          if (e.defaultPrevented) return;
+          const root = e.currentTarget as HTMLElement | null;
+          const target = root?.querySelector?.<HTMLElement>("[data-autofocus]");
+          if (target) { e.preventDefault(); target.focus(); }
+        }}
         {...props}
       >
         {children}

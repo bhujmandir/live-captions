@@ -31,6 +31,10 @@ import {
  */
 const SCROLL_MS = 220;
 
+// The surface report: how often, and how long one may take before it is dropped.
+const REPORT_EVERY_MS = 5000;
+const REPORT_TIMEOUT_MS = 4000;
+
 /**
  * Does this machine ask us not to animate?
  *
@@ -158,14 +162,19 @@ export function CaptionRenderer({ stageScale, desk = false, sampleText }: Props)
   //
   // Fire-and-forget and failure-swallowing on purpose: a diagnostics channel
   // that can take a caption surface down is worse than no diagnostics channel.
+  //
+  // One report at a time, each given REPORT_TIMEOUT_MS. A server that accepts
+  // connections and never answers would otherwise queue a request every 5 s
+  // for as long as it stalled, each holding its body, and hold up every other
+  // request to the host behind them. XHR rather than fetch: Chromium 51 has
+  // no AbortController, so a fetch there cannot be given a timeout.
   useEffect(() => {
     const surface = `${isOverlay ? "overlay" : "operator"}-${Math.random().toString(36).slice(2, 8)}`;
+    let inFlight: XMLHttpRequest | null = null;
     const report = () => {
+      if (inFlight) return; // the last one has not answered: skip, never stack
       const st = useStore.getState();
-      fetch("/api/overlay-report", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
+      const body = JSON.stringify({
           surface,
           // Which caption profile this surface loaded, and whether the server
           // had it — so a vMix input pointing at a missing profile is named
@@ -189,12 +198,28 @@ export function CaptionRenderer({ stageScale, desk = false, sampleText }: Props)
             opacity: st.settings.textBgOpacity,
             fontSize: st.settings.fontSize,
           },
-        }),
-      }).catch(() => { /* never let diagnostics break the hall screen */ });
+        });
+      try {
+        const xhr = new XMLHttpRequest();
+        xhr.open("POST", "/api/overlay-report");
+        xhr.setRequestHeader("Content-Type", "application/json");
+        xhr.timeout = REPORT_TIMEOUT_MS;
+        // loadend follows load, error, abort and timeout alike.
+        xhr.onloadend = () => { if (inFlight === xhr) inFlight = null; };
+        inFlight = xhr;
+        xhr.send(body);
+      } catch {
+        inFlight = null; // never let diagnostics break the hall screen
+      }
     };
     report();
-    const iv = window.setInterval(report, 5000);
-    return () => window.clearInterval(iv);
+    const iv = window.setInterval(report, REPORT_EVERY_MS);
+    return () => {
+      window.clearInterval(iv);
+      const pending = inFlight;
+      inFlight = null;
+      if (pending) pending.abort();
+    };
   }, []);
 
   // Cut captions where the text ACTUALLY stops fitting — ONE line at a time.

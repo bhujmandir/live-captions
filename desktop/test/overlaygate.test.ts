@@ -5,6 +5,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { rollIfLarge } from "../src/main/overlaygate";
 import { OverlayGateCore, gateArgs, type GateChild, type GateDeps } from "../src/main/overlaygate";
 import type { EngineCommand } from "../src/main/paths";
 
@@ -157,4 +161,23 @@ test("a gate that ignores SIGTERM is killed after the grace period", () => {
   assert.deepEqual(h.spawned[0].child.killed, ["SIGTERM", "SIGKILL"]);
   h.spawned[0].child.die(null, "SIGKILL");
   assert.deepEqual(h.spawned[1].args, ["overlay-gate", "--captions-port", "8766"]);
+});
+
+// ── The gate's console log never fills the disk ─────────────────────────────
+
+
+test("the gate's console log moves to .prev past its size, and not before", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gate-log-"));
+  const file = path.join(dir, "overlay-gate-console.log");
+  try {
+    assert.equal(rollIfLarge(file, 100), false, "missing file: nothing to do");
+    fs.writeFileSync(file, "x".repeat(100));
+    assert.equal(rollIfLarge(file, 100), false, "at the limit: kept");
+    fs.appendFileSync(file, "y");
+    assert.equal(rollIfLarge(file, 100), true);
+    assert.equal(fs.existsSync(file), false);
+    assert.equal(fs.statSync(file + ".prev").size, 101);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

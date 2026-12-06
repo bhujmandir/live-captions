@@ -35,7 +35,7 @@ export function ConfirmDialog({
           {description && <DialogDescription>{description}</DialogDescription>}
         </DialogHeader>
         <DialogFooter>
-          <Button variant="secondary" onClick={() => onOpenChange(false)} autoFocus>{cancelLabel}</Button>
+          <Button variant="secondary" onClick={() => onOpenChange(false)} autoFocus data-autofocus>{cancelLabel}</Button>
           <Button variant={destructive ? "dangerSolid" : "default"} onClick={run} disabled={busy}>{confirmLabel}</Button>
         </DialogFooter>
       </DialogContent>

@@ -203,11 +203,20 @@ class _RingHandler(logging.Handler):
         # thread or any logger caller. ensure_future inside the
         # threadsafe callback is the standard sync→async bridge.
         try:
-            loop.call_soon_threadsafe(
-                lambda: asyncio.ensure_future(
-                    caster.send({"type": "log", "record": entry}), loop=loop))
+            loop.call_soon_threadsafe(_spawn_log_send, caster, entry, loop)
         except RuntimeError:
             pass  # loop already closed during shutdown
+
+
+# The event loop keeps only weak references to tasks: one nobody holds can be
+# collected before it finishes. The sends are held here until they are done.
+_log_send_tasks: set = set()
+
+
+def _spawn_log_send(caster, entry, loop) -> None:
+    task = asyncio.ensure_future(caster.send({"type": "log", "record": entry}), loop=loop)
+    _log_send_tasks.add(task)
+    task.add_done_callback(_log_send_tasks.discard)
 
 _ring = _RingHandler()
 _ring.setLevel(logging.INFO)
@@ -4637,6 +4646,11 @@ async def _sarvam_session(client, connect_kwargs: dict, audio_gen,
                 last_sent = now
                 speech["last_audio_sent"] = now
                 sent_log.append((now, len(pcm) / 2 / 16000))
+                # Trimmed here as well as in the coverage check, which only
+                # runs when min_coverage is set: off, this grew for the life
+                # of the connection, about two entries a second.
+                while sent_log and sent_log[0][0] < now - COVERAGE_WINDOW_SEC:
+                    sent_log.popleft()
                 if (force_flush_sec and speech["in_progress"]
                         and now - speech["last_cut"] >= force_flush_sec):
                     # Saaras finalises only on a pause. A swami who speaks for
@@ -5715,6 +5729,35 @@ async def handle_session_delete(request: web.Request):
     return web.json_response({"ok": True, "deleted": sid})
 
 
+# The same ceiling as the app's client_max_size, which the streamed multipart
+# read does not enforce by itself.
+UPLOAD_AUDIO_MAX_BYTES = 2 * 1024**3
+# Uploads are kept so a file can be re-run without re-uploading, but a hall PC
+# is never tidied by hand: only the newest few stay.
+UPLOAD_AUDIO_KEEP = 10
+
+
+class _UploadTooLarge(Exception):
+    pass
+
+
+def _prune_uploads(uploads_dir: Path, keep: Path, limit: int) -> None:
+    """Delete all but the newest `limit` uploads (never `keep`). Never raises."""
+    try:
+        files = sorted((p for p in uploads_dir.iterdir() if p.is_file()),
+                       key=lambda p: p.stat().st_mtime, reverse=True)
+    except OSError:
+        return
+    for old in files[limit:]:
+        if old == keep:
+            continue
+        try:
+            old.unlink()
+            log.info(f"upload-audio: removed an old upload, {old.name}")
+        except OSError:
+            pass
+
+
 async def handle_upload_audio(request: web.Request):
     """POST /api/upload-audio — multipart upload, saves to captions/uploads/,
     returns {path, name, size} so the operator UI can then POST /api/start
@@ -5723,7 +5766,8 @@ async def handle_upload_audio(request: web.Request):
     The on-disk filename is timestamped + sanitized to avoid collisions and
     to keep the basename safe to embed in URLs. Files persist after the
     session — re-running with different language settings should not require
-    a re-upload.
+    a re-upload — but only the newest UPLOAD_AUDIO_KEEP are kept, and one
+    file is capped at UPLOAD_AUDIO_MAX_BYTES.
     """
     uploads_dir: Path = request.app["uploads_dir"]
     uploads_dir.mkdir(parents=True, exist_ok=True)
@@ -5741,14 +5785,26 @@ async def handle_upload_audio(request: web.Request):
     out_path = uploads_dir / f"{stamp}-{safe}"
 
     size = 0
-    with out_path.open("wb") as f:
-        while True:
-            chunk = await field.read_chunk(64 * 1024)
-            if not chunk:
-                break
-            size += len(chunk)
-            f.write(chunk)
+    try:
+        with out_path.open("wb") as f:
+            while True:
+                chunk = await field.read_chunk(64 * 1024)
+                if not chunk:
+                    break
+                size += len(chunk)
+                if size > UPLOAD_AUDIO_MAX_BYTES:
+                    raise _UploadTooLarge()
+                f.write(chunk)
+    except _UploadTooLarge:
+        out_path.unlink(missing_ok=True)
+        return web.Response(
+            status=413, text=f"that file is over {UPLOAD_AUDIO_MAX_BYTES // 1024**3} GB")
+    except BaseException:
+        # A dropped connection must not leave half a file behind for ever.
+        out_path.unlink(missing_ok=True)
+        raise
 
+    _prune_uploads(uploads_dir, keep=out_path, limit=UPLOAD_AUDIO_KEEP)
     log.info(f"upload-audio: saved {size} bytes to {out_path}")
     return web.json_response({
         "ok":   True,
@@ -5801,6 +5857,25 @@ CAPTION_GAP_WORTH_NAMING_SEC = 20.0
 OVERLAY_STALE_AFTER_SEC = 15.0
 
 
+# A real report is about 1-2 KB (12 short lines and a dozen numbers).
+OVERLAY_REPORT_MAX_BYTES = 64 * 1024
+
+
+def _report_state(state) -> dict:
+    """The `state` a surface reports, kept small: at most 24 keys, scalar
+    values only, strings cut to 64 characters. It is diagnostics, echoed by
+    /api/overlay-status, and must not become a place to park data."""
+    if not isinstance(state, dict):
+        return {}
+    out = {}
+    for k, v in list(state.items())[:24]:
+        if isinstance(v, (bool, int, float)) or v is None:
+            out[str(k)[:32]] = v
+        elif isinstance(v, str):
+            out[str(k)[:32]] = v[:64]
+    return out
+
+
 async def handle_overlay_report(request: web.Request):
     """POST /api/overlay-report — a caption surface publishing its own state.
 
@@ -5809,10 +5884,21 @@ async def handle_overlay_report(request: web.Request):
     a diagnostics channel that can break the thing it reports on is worse than
     no diagnostics channel.
     """
+    # Read at most OVERLAY_REPORT_MAX_BYTES. The app's client_max_size is set
+    # for audio uploads (gigabytes) and applies to every route, so without a
+    # limit here one bad client could pin that much memory with one report.
     try:
-        body = await request.json()
+        raw = await request.content.read(OVERLAY_REPORT_MAX_BYTES + 1)
+    except Exception:
+        return web.json_response({"ok": False, "reason": "unreadable"})
+    if len(raw) > OVERLAY_REPORT_MAX_BYTES:
+        return web.json_response({"ok": False, "reason": "too large"})
+    try:
+        body = json.loads(raw)
     except Exception:
         return web.json_response({"ok": False, "reason": "unparseable"})
+    if not isinstance(body, dict):
+        return web.json_response({"ok": False, "reason": "not an object"})
 
     surface = str(body.get("surface") or "unknown")[:64]
     if surface not in _overlay_reports and len(_overlay_reports) >= MAX_OVERLAY_REPORTS:
@@ -5850,7 +5936,7 @@ async def handle_overlay_report(request: web.Request):
 
     _overlay_reports[surface] = {
         "at":              time.time(),
-        "state":           body.get("state") or {},
+        "state":           _report_state(body.get("state")),
         "on_screen":       str(body.get("onScreen") or "")[:400],
         "on_screen_lines": [str(x)[:200] for x in on_screen_lines[:8]],
         "shown":           [str(x)[:200] for x in shown[-12:]],
@@ -8360,6 +8446,19 @@ def entry(argv: "list[str] | None" = None):
     return None
 
 
+def _quiet_console_under_shell() -> None:
+    """Under the desktop app, the console is a file the shell never rotates
+    (engine-console.log), and the engine can stay attached for days. Every
+    INFO line, captions included, is already in the rotating log file, so the
+    console keeps warnings, errors and tracebacks only: what the shell shows
+    when the engine fails. The ready line goes straight to stdout and is
+    unaffected. Only once the rotating file is known to work, so a logging
+    fault never leaves the engine silent."""
+    for h in logging.getLogger().handlers:
+        if isinstance(h, logging.StreamHandler) and not isinstance(h, logging.FileHandler):
+            h.setLevel(logging.WARNING)
+
+
 def _cmd_serve(args):
     # Under the desktop app the engine outlives its parent: a crashed window
     # must not take the hall's captions with it.
@@ -8368,6 +8467,8 @@ def _cmd_serve(args):
 
     log_path = configure_logging(args.log_dir)
     args.log_path = str(log_path) if log_path else None
+    if getattr(args, "supervised", False) and log_path:
+        _quiet_console_under_shell()
 
     # A banner, so a log covering a fortnight can be cut at the restarts.
     # Reconstructing outage 1 meant reading Task Scheduler for the times

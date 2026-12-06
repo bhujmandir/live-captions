@@ -1,7 +1,7 @@
 import { useEffect, useRef } from "react";
 import { create } from "zustand";
 import { appApi, type AppInfo } from "@/app-api";
-import { api } from "@/api";
+import { api, singleFlight } from "@/api";
 import { summarizeSurfaces, sustainedDisagreement, type SurfaceSummary, type SurfaceReport } from "@/surfaces";
 import { useStore } from "@/store";
 import type { PortStatus } from "@/port";
@@ -70,10 +70,11 @@ export function useSurfacePoll() {
   useEffect(() => {
     if (conn !== "open") return;
     let cancelled = false;
+    const fetchStatus = singleFlight(() => api.overlayStatus());
     const poll = () => {
-      api.overlayStatus()
+      fetchStatus()
         .then((st: any) => {
-          if (cancelled) return;
+          if (cancelled || !st) return;
           const sum = summarizeSurfaces(st?.surfaces as SurfaceReport[] | undefined);
           const disagreeing = sustainedDisagreement(prev.current, sum.blankWhileOthersShow);
           prev.current = sum.blankWhileOthersShow;

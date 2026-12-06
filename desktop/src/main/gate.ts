@@ -10,7 +10,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { log } from "./log";
 import { engineCommand, engineExists, defaultLogDir } from "./paths";
-import { OverlayGateCore } from "./overlaygate";
+import { OverlayGateCore, rollIfLarge } from "./overlaygate";
 
 function processCommandLine(pid: number): string | null {
   try {
@@ -42,6 +42,7 @@ export class OverlayGateSupervisor extends OverlayGateCore {
           let out: number | "ignore" = "ignore";
           try {
             fs.mkdirSync(logDir, { recursive: true });
+            rollIfLarge(consoleLog);
             out = fs.openSync(consoleLog, "a");
           } catch (err) {
             log.warn(`gate: cannot open ${consoleLog}: ${err}`);

@@ -215,16 +215,23 @@ def test_a_normal_correction_is_unaffected():
 
 
 class _FakeRequest:
-    """Just enough request for these two handlers: a JSON body, or a failure."""
+    """Just enough request for these two handlers: a JSON body, or a failure.
+    The report handler reads the raw body (to bound its size); `content`
+    serves the same payload that way."""
 
     def __init__(self, payload=None, raises=False):
         self._payload = payload
         self._raises = raises
+        self.content = self
 
     async def json(self):
         if self._raises:
             raise ValueError("not json at all")
         return self._payload
+
+    async def read(self, n=-1):
+        raw = b"not json at all" if self._raises else json.dumps(self._payload).encode()
+        return raw if n < 0 else raw[:n]
 
 
 def _body(resp):

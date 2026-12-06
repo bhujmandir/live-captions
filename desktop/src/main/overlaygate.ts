@@ -12,6 +12,7 @@
 // (`overlay-gate --captions-port N`, always passed; 8765 is a no-op), so it
 // follows the engine to a fallback port and back. docs/desktop-architecture.md.
 
+import fs from "node:fs";
 import type { ChildProcess } from "node:child_process";
 import type { EngineCommand } from "./paths";
 
@@ -165,5 +166,20 @@ export class OverlayGateCore {
       this.timer = null;
       this.spawnGate();
     }, sec * 1000);
+  }
+}
+
+/** The gate's console log is appended to across restarts; past this size it
+ *  is moved to `.prev` at the next spawn, so it can never fill the disk. Not
+ *  on every spawn: a gate in a restart loop would lose the last crash's lines. */
+export const GATE_LOG_MAX_BYTES = 2 * 1024 * 1024;
+
+export function rollIfLarge(file: string, max = GATE_LOG_MAX_BYTES): boolean {
+  try {
+    if (fs.statSync(file).size <= max) return false;
+    fs.renameSync(file, file + ".prev");
+    return true;
+  } catch {
+    return false; // missing (first run) or unreadable: append as before
   }
 }

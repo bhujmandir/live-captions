@@ -380,7 +380,7 @@ export function LiveScreen() {
             </DialogDescription>
           </DialogHeader>
           <DialogFooter>
-            <Button variant="secondary" onClick={() => setConfirmStop(false)} autoFocus>Keep capturing</Button>
+            <Button variant="secondary" onClick={() => setConfirmStop(false)} autoFocus data-autofocus>Keep capturing</Button>
             <Button variant="dangerSolid" onClick={handleStop}>Stop captions</Button>
           </DialogFooter>
         </DialogContent>

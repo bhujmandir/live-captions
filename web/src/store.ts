@@ -799,7 +799,7 @@ export const captionStore: StateCreator<State> = (set, get) => ({
     if (!sameDisplay(st.settings, st.settingsCommitted)) {
       const back = withDisplayOf(st.settings, st.settingsCommitted);
       saveSettings(back);
-      return { settings: back, settingsCommitted: back, settingsFuture: [st.settings, ...st.settingsFuture] };
+      return { settings: back, settingsCommitted: back, settingsFuture: [st.settings, ...st.settingsFuture].slice(0, 50) };
     }
     if (!st.settingsHistory.length) return {};
     const next = [...st.settingsHistory];

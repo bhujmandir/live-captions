@@ -105,7 +105,7 @@ export function OverlayUrlCard({
       {manual ? (
         <input
           readOnly
-          autoFocus
+          autoFocus data-autofocus
           value={url}
           onFocus={(e) => e.currentTarget.select()}
           className="h-8 w-full rounded-md border border-border bg-sunken px-2.5 font-mono text-[11.5px] text-fg"

@@ -16,18 +16,28 @@ let ws: WebSocket | null = null;
 let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 
 export function connectWs() {
+  // One socket per page, however often this is called: a second one would
+  // deliver every caption twice and keep its own reconnect loop alive.
+  if (ws && (ws.readyState === WebSocket.CONNECTING || ws.readyState === WebSocket.OPEN)) return;
+  if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
   const { setConn } = useStore.getState();
   const proto = location.protocol === "https:" ? "wss:" : "ws:";
-  ws = new WebSocket(`${proto}//${location.host}/ws`);
+  const sock = new WebSocket(`${proto}//${location.host}/ws`);
+  ws = sock;
   setConn("connecting");
-  ws.onopen = () => useStore.getState().setConn("open");
-  ws.onclose = () => {
+  // Each handler checks it still belongs to the current socket, so a socket
+  // that has been replaced can neither schedule a reconnect nor deliver.
+  sock.onopen = () => { if (ws === sock) useStore.getState().setConn("open"); };
+  sock.onclose = () => {
+    if (ws !== sock) return;
+    ws = null;
     useStore.getState().setConn("closed");
     if (reconnectTimer) clearTimeout(reconnectTimer);
     reconnectTimer = setTimeout(connectWs, 1500);
   };
-  ws.onerror = () => { /* onclose will fire */ };
-  ws.onmessage = (evt) => {
+  sock.onerror = () => { /* onclose will fire */ };
+  sock.onmessage = (evt) => {
+    if (ws !== sock) return;
     let msg: WsMsg;
     try { msg = JSON.parse(evt.data); } catch { return; }
     handleWsMessage(msg);
@@ -135,10 +145,40 @@ export function setApplyOnThisSurfaceForTest(fn: typeof applyOnThisSurface): voi
 
 // ── REST helpers ────────────────────────────────────────────────────
 
+// A GET that has not answered in this long is abandoned, so a stalled server
+// costs the polls below one request each, not one more every few seconds.
+// Generous because listing audio devices can take seconds on Windows.
+// AbortController is missing in Chromium 51: there, no timeout (the overlay
+// makes no polling GETs).
+export const GET_TIMEOUT_MS = 20_000;
+
 async function jget<T>(url: string): Promise<T> {
-  const r = await fetch(url);
-  if (!r.ok) throw new Error(await r.text());
-  return r.json();
+  const ac = typeof AbortController === "function" ? new AbortController() : null;
+  const timer = ac ? setTimeout(() => ac.abort(), GET_TIMEOUT_MS) : null;
+  try {
+    const r = await fetch(url, ac ? { signal: ac.signal } : undefined);
+    if (!r.ok) throw new Error(await r.text());
+    return await r.json();
+  } finally {
+    if (timer !== null) clearTimeout(timer);
+  }
+}
+
+/**
+ * Wrap a polling request so a tick is skipped while the last one is still
+ * out. Without it, a server that answers slower than the interval collects
+ * a growing queue of identical requests.
+ */
+export function singleFlight<T>(run: () => Promise<T>): () => Promise<T | undefined> {
+  let pending: Promise<T> | null = null;
+  return () => {
+    if (pending) return Promise.resolve(undefined);
+    const p = run();
+    pending = p;
+    const clear = () => { if (pending === p) pending = null; };
+    p.then(clear, clear);
+    return p;
+  };
 }
 async function jpost<T>(url: string, body?: unknown): Promise<T> {
   const r = await fetch(url, {
