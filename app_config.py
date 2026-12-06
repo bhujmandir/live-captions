@@ -419,6 +419,23 @@ SETTINGS: "list[Setting]" = [
         "consistent. More costs latency.",
         "int", default=3, min=0, step=1, unit="lines"),
     Setting(
+        "GEMINI_HEDGE_SEC", "translation", "Ask Mayura alongside after",
+        "When Gemini has not answered by then, Mayura is asked as well, so a line Gemini "
+        "cannot answer is not also kept waiting for Mayura. Gemini's answer is still used "
+        "whenever it arrives within its timeout. 0 turns this off.",
+        "float", default=2.5, min=0.0, unit="s", step=0.5),
+    Setting(
+        "GEMINI_BACKOFF_AFTER", "translation", "Skip Gemini after failures",
+        "After this many lines in a row with no answer from Gemini (overloaded, or past its "
+        "timeout), lines go straight to Mayura for a while instead of each waiting out the "
+        "timeout. 0 never skips.",
+        "int", default=3, min=0, step=1, unit="lines"),
+    Setting(
+        "GEMINI_BACKOFF_SEC", "translation", "Skip Gemini for",
+        "How long lines go straight to Mayura once Gemini is skipped. Then one line tries "
+        "Gemini again. Lines in this time are not briefed with the glossary.",
+        "float", default=30.0, min=0.0, min_exclusive=True, unit="s", step=5.0),
+    Setting(
         "CAPTION_GLOSSARY", "translation", "Glossary file",
         "The brief and the term renderings given to the translator on every line. It is "
         "the whole quality margin: Gemini asked cold makes the cheap translator's "

@@ -94,6 +94,26 @@ for a machine with no screen. The design and every interface between the parts a
   hostname in a name that zeroconf caps at 63 bytes, and its refusal escaped the server. The
   name is now shortened (with a hash, so it stays unique), and any failure of the advert is a
   warning: captions carry on, and sidecars fall back to `CAPTIONS_WS_URL`.
+- **Fixed: captions fell further and further behind the speaker while Gemini was overloaded.**
+  On 6 December Gemini answered "503, high demand" or nothing within its 5 s timeout on 12 of
+  25 lines. Each of those took 6-7 s (the timeout, then Mayura), and one lock around
+  translate-and-deliver made every line wait for the one before it to be translated, so the
+  lag grew with each caption. Now:
+  - lines translate in parallel and are delivered in the order spoken (at most 8 at once);
+  - a Gemini with no answer by 2.5 s has Mayura asked alongside (`GEMINI_HEDGE_SEC`); Gemini's
+    answer still wins if it comes, and if not, the line costs the 5 s timeout, not 6-7 s;
+  - 3 overload failures in a row (429, 5xx, timeout, network) send lines straight to Mayura
+    for 30 s, then Gemini is tried again (`GEMINI_BACKOFF_AFTER`, `GEMINI_BACKOFF_SEC`, in
+    Preferences). Lines in that time are unbriefed: the glossary does not reach them;
+  - every caption logs where its time went (assembly, translation, waiting for the caption
+    before), with no caption text.
+
+  On a 5-minute replay with Gemini failing as often as it did that day (simulated; Sarvam and
+  Mayura real), the last words to the screen went from a median of 11.5 s (worst 21.8 s, 55 of
+  77 captions over 8 s) to 2.0 s (worst 7.7 s, none over 8 s). Parallel translation and the
+  hedge do most of that alone: with the back-off off the median was 3.2 s, the worst the same
+  and none over 8 s, and Gemini translated 40 lines rather than 23. The back-off trades those
+  17 briefed lines for 1.2 s. Set `GEMINI_BACKOFF_AFTER` to 0 to put the glossary first.
 
 ### Still not proven
 
@@ -113,6 +133,11 @@ for a machine with no screen. The design and every interface between the parts a
   Chrome on macOS**, against a local engine with several overlay tabs open. Not in vMix, not in
   Chromium 51 and not on Windows. Before relying on Apply now in a hall, apply once with the
   overlay on preview and watch it change.
+- **The caption-lag fix has met a real overloaded Gemini only in a simulation.** The replay
+  used real speech and real Mayura, but Gemini's failures were replayed from 6 December's
+  rates at random; a real outage comes in runs, which the back-off handles better than the
+  simulation shows. The measured lag starts at the speech service's final, so its own
+  finalising (about a second) and the overlay's line queue come on top.
 
 ---
 

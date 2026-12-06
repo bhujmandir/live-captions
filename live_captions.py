@@ -679,6 +679,11 @@ class SentenceAssembler:
         self._parts: list[str] = []
         self._first_at: float  = 0.0
         self._last_at: float   = 0.0
+        # When the sentence last released began and ended arriving, as
+        # (first fragment, last fragment). Read by the caller straight after
+        # a release, for the per-caption timing line: how long the words were
+        # held here is one of the four places a caption's lateness comes from.
+        self.last_span: tuple[float, float] = (0.0, 0.0)
 
     @property
     def pending(self) -> bool:
@@ -686,6 +691,7 @@ class SentenceAssembler:
 
     def _take(self) -> str:
         out = " ".join(self._parts)
+        self.last_span = (self._first_at, self._last_at)
         self._parts.clear()
         return out
 
@@ -695,6 +701,7 @@ class SentenceAssembler:
         if not frag:
             return None
         if not self.enabled:
+            self.last_span = (now, now)
             return frag
         if not self._parts:
             self._first_at = now
@@ -3694,6 +3701,57 @@ GEMINI_TIMEOUT_SEC = _env_float("GEMINI_TIMEOUT_SEC", 5.0)
 # How many previously translated lines to offer as context. Enough to keep
 # pronouns and topic consistent; small enough not to cost latency.
 GEMINI_CONTEXT_LINES = int(_env_float("GEMINI_CONTEXT_LINES", 3))
+# Past this with no answer from Gemini, Mayura is asked ALONGSIDE it. Gemini
+# keeps its whole GEMINI_TIMEOUT_SEC and its answer is used if it comes; the
+# hedge only means that when it does not, Mayura's answer is already in hand
+# instead of being asked for after the timeout. 0 turns the hedge off. (The
+# timeout itself is not shortened: 2.5s was tried and cut healthy calls.)
+GEMINI_HEDGE_SEC = _env_float("GEMINI_HEDGE_SEC", 2.5)
+# While Gemini is overloaded (HTTP 503 "high demand", 429, timeouts), every
+# line waited the full timeout and then got Mayura anyway: on 6 December 12 of
+# 25 lines did, at 6-7 s each, against ~4-6 s between captions, so the lag
+# snowballed. After this many such failures in a row, lines go straight to
+# Mayura for GEMINI_BACKOFF_SEC, then one line tries Gemini again.
+GEMINI_BACKOFF_AFTER = int(_env_float("GEMINI_BACKOFF_AFTER", 3))
+GEMINI_BACKOFF_SEC = _env_float("GEMINI_BACKOFF_SEC", 30.0)
+
+
+class GeminiBackoff:
+    """Counts Gemini's OVERLOAD failures in a row and, past a limit, says to
+    skip it for a while. A refusal or a 400 is not overload and is not
+    counted: it says nothing about whether the next line will be slow.
+
+    Holds no clock; the caller passes `now`, so tests drive it directly.
+    """
+
+    def __init__(self, after: int, cool_sec: float) -> None:
+        self.after = max(0, int(after))
+        self.cool_sec = float(cool_sec)
+        self.failures = 0
+        self.until = 0.0
+
+    def skipping(self, now: float) -> bool:
+        """True while lines should go straight to the next rung."""
+        return self.after > 0 and now < self.until
+
+    def overloaded(self, now: float, why: str) -> None:
+        self.failures += 1
+        if self.after > 0 and self.failures >= self.after and now >= self.until:
+            self.until = now + self.cool_sec
+            log.warning(
+                f"Gemini: {self.failures} lines in a row got no answer ({why}). "
+                f"Sending lines straight to the next translator for "
+                f"{self.cool_sec:g}s, then trying Gemini again. The glossary is "
+                f"not applied to those lines.")
+
+    def answered(self) -> None:
+        if self.failures >= self.after > 0:
+            log.info("Gemini: answering again; lines go to Gemini first")
+        self.failures = 0
+        self.until = 0.0
+
+
+GEMINI_BACKOFF = GeminiBackoff(GEMINI_BACKOFF_AFTER, GEMINI_BACKOFF_SEC)
 
 
 def _env_choice(name: str, allowed: tuple[str, ...], default: str) -> str:
@@ -3969,8 +4027,11 @@ async def _gemini_translate(session: aiohttp.ClientSession, api_key: str,
                              "retrying without, and remembering")
                     return None, True
                 log.warning(f"Gemini {model}: HTTP {resp.status}: {snippet!r}")
+                if resp.status == 429 or resp.status >= 500:
+                    GEMINI_BACKOFF.overloaded(time.time(), f"HTTP {resp.status}")
                 return None, False
             data = await resp.json()
+            GEMINI_BACKOFF.answered()
             out = parse_gemini_response(data)
             if out is None:
                 # Name it: a safety block, a truncation and an empty answer
@@ -3991,9 +4052,12 @@ async def _gemini_translate(session: aiohttp.ClientSession, api_key: str,
         raise
     except asyncio.TimeoutError:
         log.warning(f"Gemini: no answer within {timeout_sec:.1f}s — falling back")
+        GEMINI_BACKOFF.overloaded(time.time(), f"no answer within {timeout_sec:.1f}s")
         return None
     except Exception as e:
         log.warning(f"Gemini: {type(e).__name__}: {e} — falling back")
+        if isinstance(e, aiohttp.ClientError):
+            GEMINI_BACKOFF.overloaded(time.time(), type(e).__name__)
         return None
 
 
@@ -4099,15 +4163,40 @@ async def translate_line(session: aiohttp.ClientSession, text: str, *,
     With no `sarvam_key` there is no Mayura rung: the ladder is Gemini (if
     configured) then the source text, and no Mayura request is made.
     """
-    if TRANSLATOR == "gemini" and gemini_key:
-        out = await _gemini_translate(
+    def ask_mayura():
+        return _mayura_translate(
+            session, sarvam_key, text,
+            source_lang=source_lang, target_lang=target_lang, model=mayura_model,
+        )
+
+    mayura_task: asyncio.Future | None = None
+    # While Gemini is overloaded, lines skip it (GEMINI_BACKOFF): each would
+    # wait the whole timeout and then get Mayura anyway.
+    if TRANSLATOR == "gemini" and gemini_key and not GEMINI_BACKOFF.skipping(time.time()):
+        gemini_task = asyncio.ensure_future(_gemini_translate(
             session, gemini_key, text,
             source_lang=source_lang, target_lang=target_lang,
             brief=brief, glossary=glossary, context=context,
-        )
+        ))
+        try:
+            # The hedge: a slow Gemini starts Mayura alongside it, so a line
+            # Gemini cannot answer costs its timeout, not timeout + Mayura.
+            # Gemini's answer still wins whenever it comes in time.
+            if sarvam_key and GEMINI_HEDGE_SEC > 0:
+                done, _ = await asyncio.wait({gemini_task}, timeout=GEMINI_HEDGE_SEC)
+                if not done:
+                    mayura_task = asyncio.ensure_future(ask_mayura())
+            out = await gemini_task
+        except BaseException:
+            for t in (gemini_task, mayura_task):
+                if t is not None and not t.done():
+                    t.cancel()
+            raise
         # Same reason as the door below: whitespace is truthy and blank.
         # A model that answers with a space has not answered.
         if (out or "").strip():
+            if mayura_task is not None and not mayura_task.done():
+                mayura_task.cancel()
             return out.strip()
         log.info("Gemini gave no answer — falling back to "
                  + ("Mayura" if sarvam_key else "the source text (no Mayura rung)")
@@ -4117,10 +4206,9 @@ async def translate_line(session: aiohttp.ClientSession, text: str, *,
         # succeed and go straight to the bottom rung.
         _note_no_mayura_rung()
         return text
-    out = await _mayura_translate(
-        session, sarvam_key, text,
-        source_lang=source_lang, target_lang=target_lang, model=mayura_model,
-    )
+    # A raise here is NOT swallowed: the fan-out substitutes the source text
+    # per target and logs it, so a broken rung stays visible.
+    out = await (mayura_task if mayura_task is not None else ask_mayura())
     # The promise in the docstring is kept HERE, not delegated. It used to rest
     # entirely on _mayura_translate remembering to `return text` in each of its
     # three failure paths; changing any one of them to return the empty string
@@ -4311,14 +4399,20 @@ async def _sarvam_session(client, connect_kwargs: dict, audio_gen,
             enabled      = SENTENCE_MODE,
         )
 
-        async def _emit_sentence(text: str) -> None:
-            """Translate one assembled sentence and push it to every surface.
+        async def _translate_sentence(text: str) -> dict[str, str]:
+            """Stage one of a caption: every wanted language, from the network.
 
-            Called from two places — the message loop, when a sentence
+            Runs as soon as the sentence is released, alongside any caption
+            still being translated (see _publish). Its context is the lines
+            DELIVERED so far, taken now: in a burst a line may not see the one
+            just before it, which is the price of not queueing behind it.
+
+            Reached from two places — the message loop, when a sentence
             closes itself, and the audio sender, when the speaker stops
             talking mid-sentence. Both paths must produce identical output,
             which is why this is one function and not two code paths.
             """
+            context_now = list(recent_lines)
             # ── Multi-target fan-out ─────────────────────────────
             # The display wants `target`; each enabled feed wants
             # its own target_lang. Saaras returned text in
@@ -4349,7 +4443,7 @@ async def _sarvam_session(client, connect_kwargs: dict, audio_gen,
                         # Only the display target gets continuity context;
                         # a feed in another language has its own thread of
                         # meaning and would be confused by English lines.
-                        context=recent_lines if tgt == target else None,
+                        context=context_now if tgt == target else None,
                         mayura_model=mayura_model_for(saaras_out, tgt),
                     )
                     return tgt, out
@@ -4388,6 +4482,12 @@ async def _sarvam_session(client, connect_kwargs: dict, audio_gen,
                 # No Mayura available — substitute source text so
                 # downstream still gets something.
                 for t in wanted: translated[t] = text
+            return translated
+
+        async def _deliver_sentence(text: str, translated: dict[str, str]) -> None:
+            """Stage two: rules, then every surface. Always in spoken order
+            (see _publish), so the context and the record stay in sequence."""
+            registry = state.get("feed_registry") if state else None
 
             # ── Post-translate rule pass ─────────────────────────
             # Apply substitution rules to each target's output
@@ -4481,12 +4581,43 @@ async def _sarvam_session(client, connect_kwargs: dict, audio_gen,
         # loop's ready queue enough to delay the message loop's discovery of
         # a dropped connection. A task that exists only while a caption is in
         # flight costs nothing when nothing is being said.
-        publish_lock = asyncio.Lock()
+        #
+        # Translation is NOT serialised, only delivery. Each caption starts
+        # translating the moment it is released and waits only for the caption
+        # before it to be DELIVERED. With one lock around both, a line that took
+        # Gemini's full timeout (6-7 s with the fallback) held every line behind
+        # it for that long too, and at ~4-6 s between captions the lag grew with
+        # each one: 6 December, five such lines in a row.
         in_flight: set[asyncio.Task] = set()
+        last_publish: list[asyncio.Task | None] = [None]
+        # A ceiling, not a queue anyone should reach: speech releases about a
+        # sentence a second at most, and the slowest translation is ~7 s.
+        translate_slots = asyncio.Semaphore(8)
 
-        async def _publish(text: str) -> None:
-            async with publish_lock:
-                await _emit_sentence(text)
+        async def _publish(text: str, before: "asyncio.Task | None",
+                           span: tuple[float, float], released_at: float) -> None:
+            async with translate_slots:
+                translated = await _translate_sentence(text)
+            translated_at = time.time()
+            if before is not None and not before.done():
+                # Order, not success: a caption that failed has already said so
+                # (_publish_finished) and must not hold the next one back.
+                await asyncio.wait({before})
+            delivered_wait = time.time() - translated_at
+            await _deliver_sentence(text, translated)
+            first_at, last_at = span
+            if last_at:
+                done_at = time.time()
+                # The four places a caption's lateness comes from, in one line
+                # with no caption text in it. "Since the last words" is from the
+                # final for the last fragment; the speech itself ended a little
+                # before that (the speech service's own finalising time).
+                log.info(
+                    f"caption timing: {done_at - last_at:.1f}s since the last words "
+                    f"arrived ({done_at - first_at:.1f}s since the first) = "
+                    f"held {released_at - last_at:.1f}s in assembly + "
+                    f"translated {translated_at - released_at:.1f}s + "
+                    f"waited {delivered_wait:.1f}s for the caption before")
 
         def _publish_finished(task: "asyncio.Task") -> None:
             """Retire the task AND say something if it died.
@@ -4514,7 +4645,10 @@ async def _sarvam_session(client, connect_kwargs: dict, audio_gen,
 
         def _hand_off(text: str) -> None:
             """Start publishing a sentence. Never blocks, never awaits."""
-            task = asyncio.create_task(_publish(text), name="publish-caption")
+            span = assembler.last_span
+            task = asyncio.create_task(
+                _publish(text, last_publish[0], span, time.time()), name="publish-caption")
+            last_publish[0] = task
             in_flight.add(task)
             task.add_done_callback(_publish_finished)
 
