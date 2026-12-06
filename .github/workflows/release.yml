@@ -1,0 +1,208 @@
+# Builds every platform at once: the "build everything from anywhere" path.
+# PyInstaller cannot cross-compile, so each OS builds on its own runner, with the
+# same command a person runs locally: `node scripts/dist.mjs --yes`.
+#
+#   push a tag vX.Y.Z      -> build all four, then a DRAFT GitHub Release with every file
+#   Run workflow (manual)  -> build all four and upload them as workflow artifacts;
+#                             give a tag to also create the draft release for it
+#
+# Nothing reaches a hall PC until a person publishes the draft (electron-updater
+# does not see drafts). docs/releasing.md is the runbook. Signing is wired to
+# secrets and skipped with a ::warning:: when they are absent.
+
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag to release (vX.Y.Z). Leave empty to just build and upload artifacts from the chosen branch."
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+env:
+  TAG: ${{ github.event.inputs.tag || (github.ref_type == 'tag' && github.ref_name) || '' }}
+
+jobs:
+  check:
+    name: Versions agree (and match the tag)
+    runs-on: ubuntu-22.04
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      prerelease: ${{ steps.v.outputs.prerelease }}
+      ref: ${{ steps.v.outputs.ref }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ env.TAG || github.sha }}
+      - run: node scripts/check-version.mjs "$TAG"
+      - id: v
+        run: |
+          v="$(sed -n 's/^VERSION = "\(.*\)"$/\1/p' version.py)"
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          if [[ "$v" == *-* ]]; then echo "prerelease=true" >> "$GITHUB_OUTPUT"; else echo "prerelease=false" >> "$GITHUB_OUTPUT"; fi
+          echo "ref=${TAG:-$GITHUB_SHA}" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build ${{ matrix.name }}
+    needs: check
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: windows-x64
+            os: windows-latest
+          - name: mac-arm64
+            os: macos-15
+          # macos-13 was retired in Dec 2025; macos-15-intel is GitHub's last x86_64 image.
+          - name: mac-x64
+            os: macos-15-intel
+          - name: linux-x64
+            os: ubuntu-22.04
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.check.outputs.ref }}
+      # Node is the one prerequisite; dist.mjs gets pnpm via corepack and uv
+      # (with its own Python) by itself, exactly as on a person's machine.
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+
+      - name: Linux build dependencies
+        if: runner.os == 'Linux'
+        # libportaudio2 is bundled INTO the engine; xvfb runs the app's self-test.
+        run: sudo apt-get update && sudo apt-get install -y libportaudio2 binutils xvfb
+
+      - name: Signing status
+        env:
+          CSC_LINK: ${{ secrets.CSC_LINK }}
+          WIN_CSC_LINK: ${{ secrets.WIN_CSC_LINK }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+        run: |
+          case "$RUNNER_OS" in
+            macOS)
+              if [ -z "$CSC_LINK" ]; then
+                echo "::warning title=Unsigned macOS build (${{ matrix.name }})::CSC_LINK is not set. The app is ad-hoc signed and NOT notarized: users must right-click > Open (or allow it in System Settings > Privacy & Security), and electron-updater cannot install updates into it."
+              elif [ -z "$APPLE_ID" ] || [ -z "$APPLE_TEAM_ID" ] || [ -z "$APPLE_APP_SPECIFIC_PASSWORD" ]; then
+                echo "::warning title=macOS build not notarized (${{ matrix.name }})::Signed with CSC_LINK, but APPLE_ID / APPLE_APP_SPECIFIC_PASSWORD / APPLE_TEAM_ID are not all set, so it is not notarized. Gatekeeper will still warn on first launch."
+              fi ;;
+            Windows)
+              if [ -z "$WIN_CSC_LINK" ]; then
+                echo "::warning title=Unsigned Windows build::WIN_CSC_LINK is not set. The installer is unsigned: SmartScreen will warn ('Windows protected your PC' > More info > Run anyway)."
+              fi ;;
+          esac
+
+      - name: Build everything (node scripts/dist.mjs)
+        env:
+          # Empty secrets arrive as empty strings; dist.mjs treats empty as absent.
+          CSC_LINK: ${{ secrets.CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
+          WIN_CSC_LINK: ${{ secrets.WIN_CSC_LINK }}
+          WIN_CSC_KEY_PASSWORD: ${{ secrets.WIN_CSC_KEY_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: node scripts/dist.mjs --yes --out out
+
+      - name: CLI archive and installed deb run on a bare ubuntu:22.04
+        if: runner.os == 'Linux'
+        run: node scripts/check-bare-linux.mjs out/live-captions-cli-*-linux-x64.tar.gz out/Live-Captions-*-linux-amd64.deb
+
+      - name: Engine inside the packaged app answers
+        working-directory: desktop
+        run: |
+          case "$RUNNER_OS" in
+            macOS)   for a in release/mac*/"Live Captions.app"; do eng="$a/Contents/Resources/engine/live-captions"; done ;;
+            Windows) eng="release/win-unpacked/resources/engine/live-captions.exe" ;;
+            Linux)   eng="release/linux-unpacked/resources/engine/live-captions" ;;
+          esac
+          out="$("$eng" version)"
+          echo "$out"
+          echo "$out" | grep -q "${{ needs.check.outputs.version }}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.name }}
+          path: out/*
+          if-no-files-found: error
+          retention-days: 14
+
+  release:
+    name: Draft GitHub Release
+    needs: [check, build]
+    # Only for a tag; a manual run without one stops at the uploaded artifacts.
+    if: github.ref_type == 'tag' || github.event.inputs.tag != ''
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.check.outputs.ref }}
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+      - name: js-yaml for the mac metadata merge
+        working-directory: desktop
+        run: corepack pnpm install --frozen-lockfile
+        env:
+          COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          pattern: dist-*
+
+      - name: Merge macOS updater metadata (arm64 + x64)
+        run: node scripts/merge-mac-update-yml.mjs artifacts/dist-mac-arm64 artifacts/dist-mac-x64 merged
+
+      - name: Assemble, checksum
+        run: |
+          mkdir -p upload
+          for d in artifacts/dist-*; do
+            for f in "$d"/*; do
+              case "$(basename "$f")" in *-mac.yml|SHA256SUMS) continue ;; esac
+              cp "$f" upload/
+            done
+          done
+          cp merged/*.yml upload/
+          cd upload
+          sha256sum -- * > SHA256SUMS
+          cat SHA256SUMS
+          for need in latest.yml latest-mac.yml latest-linux.yml; do
+            [ -f "$need" ] || { echo "::error::$need is missing: that platform would never see this update"; exit 1; }
+          done
+
+      - name: Create the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.check.outputs.version }}
+          PRERELEASE: ${{ needs.check.outputs.prerelease }}
+        run: |
+          cat > notes.md <<EOF
+          Live Captions $VERSION.
+
+          **Draft.** Hall PCs pick this up only once it is published. Before publishing, follow
+          docs/releasing.md: install on a test machine, replay a recording, confirm the overlay.
+
+          - Windows: \`Live-Captions-Setup-$VERSION.exe\` (per-user, no admin rights needed)
+          - macOS: \`.dmg\` for Apple silicon (arm64) or Intel (x64)
+          - Linux: \`.AppImage\` or \`.deb\`
+          - Headless / CLI only: \`live-captions-cli-$VERSION-<os>-<arch>\`
+          - Nothing else to install: Python and every library are inside.
+          - \`SHA256SUMS\` lists every file.
+          EOF
+          extra=""
+          [ "$PRERELEASE" = "true" ] && extra="--prerelease"
+          gh release create "$TAG" --draft $extra --title "Live Captions $VERSION" --notes-file notes.md upload/*

@@ -1,0 +1,43 @@
+{
+  "name": "live-captions-desktop",
+  "productName": "Live Captions",
+  "version": "1.0.0",
+  "description": "Live Captions desktop shell: tray, engine supervision and updates for the caption engine",
+  "author": "Bhuj Mandir",
+  "license": "SEE LICENSE IN ../LICENSE",
+  "private": true,
+  "packageManager": "pnpm@9.15.0",
+  "main": "dist/main.js",
+  "homepage": "https://github.com/bhujmandir/live-captions",
+  "repository": "github:bhujmandir/live-captions",
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "dev": "node scripts/build.mjs && electron .",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "lint": "eslint src scripts test",
+    "icons": "node scripts/make-icons.mjs",
+    "dist": "node scripts/build.mjs && electron-builder --publish never",
+    "dist:dir": "node scripts/build.mjs && electron-builder --dir --publish never",
+    "test": "node scripts/test.mjs"
+  },
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "@types/node": "^22.20.7",
+    "electron": "^45.6.1",
+    "electron-builder": "^26.18.0",
+    "electron-store": "^12.0.0",
+    "electron-updater": "^6.8.11",
+    "esbuild": "^0.28.2",
+    "eslint": "^10.16.0",
+    "png-to-ico": "^3.0.2",
+    "sharp": "^0.35.6",
+    "typescript": "^5.9.3",
+    "typescript-eslint": "^8.74.0"
+  },
+  "pnpm": {
+    "onlyBuiltDependencies": [
+      "esbuild",
+      "sharp"
+    ]
+  }
+}

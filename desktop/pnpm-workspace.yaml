@@ -1,0 +1,11 @@
+# Same two keys as web/pnpm-workspace.yaml, for the same reason: `packages`
+# makes this directory a workspace root on pnpm 9/10, `allowBuilds` is what
+# pnpm 11+ reads instead of package.json's `pnpm.onlyBuiltDependencies`.
+packages:
+  - .
+allowBuilds:
+  esbuild: true
+  sharp: true
+  # Only used by electron-builder's Squirrel.Windows target, which this
+  # project does not build (NSIS is the Windows installer).
+  electron-winstaller: false

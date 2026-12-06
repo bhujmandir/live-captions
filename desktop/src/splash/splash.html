@@ -1,0 +1,184 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; font-src 'self' file:">
+<title>Live Captions</title>
+<style>
+  /* The UI's own fonts, shipped with the shell: the engine (which serves the
+     UI) is not running while this page shows. */
+  @font-face {
+    font-family: "Instrument Sans Variable"; font-style: normal; font-display: swap; font-weight: 400 700;
+    src: url("fonts/instrument-sans-latin-wght-normal.woff2") format("woff2-variations");
+  }
+  @font-face {
+    font-family: "JetBrains Mono Variable"; font-style: normal; font-display: swap; font-weight: 100 800;
+    src: url("fonts/jetbrains-mono-latin-wght-normal.woff2") format("woff2-variations");
+  }
+  /* --bg matches web/src/index.css and the window's own background (window.ts),
+     in both themes. The theme is the UI's last choice, through nativeTheme. */
+  :root {
+    --bg: #141418; --glow: #1c1d23; --surface: #1a1b20; --elevated: #222329; --border: #2c2d34;
+    --fg: #f2f3f6; --fg-muted: #979ca8; --fg-faint: #5d6370; --log: #c9cdd6;
+    --hover-bg: #2a2b32; --hover-border: #3a3b44;
+    --accent: #ff8c00; --accent-hover: #ff9a1f; --on-accent: #1d1206;
+    --danger: #e5484d; --ok: #3fb950; --warn: #e5a50a;
+    --mono: "JetBrains Mono Variable", ui-monospace, "SF Mono", "Cascadia Mono", Consolas, monospace;
+    color-scheme: dark;
+  }
+  @media (prefers-color-scheme: light) {
+    :root {
+      --bg: #f7f6f8; --glow: #ffffff; --surface: #ffffff; --elevated: #efedf1; --border: #dedbe2;
+      --fg: #18171c; --fg-muted: #67646e; --fg-faint: #8e8a95; --log: #34323a;
+      --hover-bg: #e6e3e9; --hover-border: #cdc9d2;
+      --accent: #e57a00; --accent-hover: #f28a12; --on-accent: #ffffff;
+      --danger: #c9363b; --ok: #1f883d; --warn: #9a6700;
+      color-scheme: light;
+    }
+    .mark { box-shadow: 0 12px 40px rgba(0,0,0,.14), 0 0 0 1px rgba(0,0,0,.06) !important; }
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    background: radial-gradient(ellipse 80% 60% at 50% 0%, var(--glow) 0%, var(--bg) 60%), var(--bg);
+    color: var(--fg);
+    font: 14px/1.5 "Instrument Sans Variable", -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+    -webkit-font-smoothing: antialiased;
+    user-select: none;
+    overflow: hidden;
+  }
+  .titlebar { position: fixed; inset: 0 0 auto 0; height: 40px; -webkit-app-region: drag; z-index: 1; }
+  .scroll { height: 100%; overflow-y: auto; }
+  main {
+    min-height: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center;
+    padding: 64px 32px 56px;
+  }
+  .view { display: none; width: 100%; flex-direction: column; align-items: center; }
+  main[data-view="starting"] .v-starting,
+  main[data-view="failed"] .v-failed { display: flex; }
+
+  .mark { width: 72px; height: 72px; border-radius: 17px; box-shadow: 0 12px 40px rgba(0,0,0,.45), 0 0 0 1px rgba(255,255,255,.06); }
+  .mark.small { width: 44px; height: 44px; border-radius: 11px; }
+  h1 { font-size: 20px; font-weight: 600; letter-spacing: -0.01em; margin: 22px 0 6px; text-align: center; text-wrap: balance; }
+  .status { color: var(--fg-muted); min-height: 21px; text-align: center; max-width: 560px; text-wrap: pretty; }
+  .bar { margin-top: 22px; width: 180px; height: 3px; border-radius: 3px; background: var(--elevated); overflow: hidden; }
+  .bar::after {
+    content: ""; display: block; width: 40%; height: 100%; border-radius: 3px; background: var(--accent);
+    animation: slide 1.4s cubic-bezier(.65,0,.35,1) infinite;
+  }
+  @keyframes slide { 0% { transform: translateX(-100%); } 100% { transform: translateX(250%); } }
+
+  .badge {
+    display: inline-flex; align-items: center; gap: 8px; color: var(--danger);
+    font-weight: 600; font-size: 12px; letter-spacing: .04em; text-transform: uppercase;
+  }
+  .badge::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--danger); }
+
+  /* Failure */
+  .v-failed .badge { margin-top: 18px; }
+  .logbox { width: min(760px, 100%); margin-top: 24px; }
+  pre.log {
+    margin: 0; max-height: 280px; overflow: auto; padding: 14px 16px; border-radius: 10px;
+    background: var(--surface); border: 1px solid var(--border); color: var(--log);
+    font: 12px/1.55 var(--mono); white-space: pre-wrap; word-break: break-word; user-select: text;
+  }
+  .logpath { color: var(--fg-muted); font-size: 12px; margin: 8px 2px 0; word-break: break-all; user-select: text; }
+  .actions { display: flex; gap: 10px; justify-content: center; margin-top: 22px; flex-wrap: wrap; }
+
+  button {
+    font: inherit; font-weight: 600; border-radius: 9px; padding: 9px 16px; cursor: pointer;
+    border: 1px solid var(--border); background: var(--elevated); color: var(--fg);
+    transition: background .12s, border-color .12s, opacity .12s;
+  }
+  button:hover:not(:disabled) { border-color: var(--hover-border); background: var(--hover-bg); }
+  button:disabled { opacity: .45; cursor: default; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
+  button.primary:hover:not(:disabled) { background: var(--accent-hover); border-color: var(--accent-hover); }
+  button.link { background: none; border: none; padding: 2px 0; color: var(--fg-muted); font-weight: 500; text-decoration: underline; text-underline-offset: 3px; text-decoration-color: var(--border); }
+  button.link:hover:not(:disabled) { background: none; color: var(--fg); }
+  button:focus-visible, input:focus-visible, summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+  @media (prefers-reduced-motion: reduce) {
+    .bar::after { animation: none; width: 100%; opacity: .5; }
+  }
+  .version { position: fixed; bottom: 14px; left: 0; right: 0; text-align: center; color: var(--fg-faint); font-size: 12px; pointer-events: none; }
+</style>
+</head>
+<body>
+<div class="titlebar"></div>
+<div class="scroll">
+<main id="root" data-view="starting">
+
+  <!-- Starting -->
+  <section class="view v-starting">
+    <svg class="mark" viewBox="0 0 1024 1024" aria-hidden="true">
+      <rect width="1024" height="1024" rx="228" fill="#16181d"/>
+      <rect x="232" y="392" width="560" height="96" rx="48" fill="#f2f3f6"/>
+      <rect x="232" y="536" width="316" height="96" rx="48" fill="#f2f3f6"/>
+      <rect x="596" y="536" width="96" height="96" rx="48" fill="#ff8c00"/>
+    </svg>
+    <h1>Live Captions</h1>
+    <div class="status" id="s-status" role="status">Starting the caption engine…</div>
+    <div class="bar" role="progressbar" aria-label="Starting"></div>
+  </section>
+
+  <!-- A failure the engine reported -->
+  <section class="view v-failed">
+    <svg class="mark" viewBox="0 0 1024 1024" aria-hidden="true">
+      <rect width="1024" height="1024" rx="228" fill="#16181d"/>
+      <rect x="232" y="392" width="560" height="96" rx="48" fill="#f2f3f6"/>
+      <rect x="232" y="536" width="316" height="96" rx="48" fill="#f2f3f6"/>
+      <rect x="596" y="536" width="96" height="96" rx="48" fill="#ff8c00"/>
+    </svg>
+    <h1 id="f-title">Live Captions</h1>
+    <div class="status" id="f-message"></div>
+    <span class="badge">Captions are not running</span>
+    <div class="logbox" id="f-logbox">
+      <pre class="log" id="f-log"></pre>
+      <div class="logpath" id="f-logpath"></div>
+    </div>
+    <div class="actions">
+      <button class="primary" id="f-retry">Retry</button>
+      <button id="f-openlogs">Open logs</button>
+    </div>
+  </section>
+</main>
+</div>
+<div class="version" id="version"></div>
+<script>
+  (function () {
+    "use strict";
+    var s = window.splash;
+    var $ = function (id) { return document.getElementById(id); };
+    var root = $("root");
+    if (!s) { $("s-status").textContent = "This page belongs to the Live Captions app."; return; }
+    $("version").textContent = s.version ? "Version " + s.version : "";
+
+    // ── Failure ────────────────────────────────────────────────────────────
+    $("f-retry").addEventListener("click", function () { s.retry(); });
+    $("f-openlogs").addEventListener("click", function () { s.openLogs(); });
+    function showFailed(st) {
+      $("f-title").textContent = st.title;
+      $("f-message").textContent = st.message;
+      var lines = st.logLines || [];
+      $("f-logbox").style.display = lines.length ? "" : "none";
+      $("f-log").textContent = lines.join("\n");
+      $("f-log").scrollTop = $("f-log").scrollHeight;
+      $("f-logpath").textContent = lines.length && st.logPath ? "Last " + lines.length + " lines of " + st.logPath : "";
+      $("f-openlogs").style.display = st.hasLogs ? "" : "none";
+    }
+
+    // ── State ──────────────────────────────────────────────────────────────
+    s.onState(function (st) {
+      if (st.kind === "failed") {
+        root.dataset.view = "failed";
+        showFailed(st);
+      } else {
+        root.dataset.view = "starting";
+        $("s-status").textContent = st.message;
+      }
+    });
+  })();
+</script>
+</body>
+</html>

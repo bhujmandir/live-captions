@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <!--
+    Live Captions app mark. Master for every app icon size (scripts/make-icons.mjs).
+    Two caption lines on a deep neutral tile: the top line is on screen, the
+    bottom one is still being built, and the saffron block is where the next
+    words arrive. Flat colour, no gradients; it has to read at 16 px.
+  -->
+  <rect width="1024" height="1024" rx="228" fill="#16181d"/>
+  <rect x="232" y="392" width="560" height="96" rx="48" fill="#f2f3f6"/>
+  <rect x="232" y="536" width="316" height="96" rx="48" fill="#f2f3f6"/>
+  <rect x="596" y="536" width="96" height="96" rx="48" fill="#ff8c00"/>
+</svg>

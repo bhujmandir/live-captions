@@ -1,0 +1,122 @@
+# electron-builder 26 configuration. docs/releasing.md explains signing and the
+# release workflow; this file is what each platform's installer contains.
+
+appId: org.bhujmandir.livecaptions
+productName: Live Captions
+copyright: Copyright © Bhuj Mandir
+
+directories:
+  output: release
+  buildResources: build
+
+# Everything the app runs is bundled into dist/ by scripts/build.mjs, so no
+# node_modules are shipped (the runtime deps are devDependencies on purpose).
+files:
+  - dist/**/*
+  - package.json
+asar: true
+# The UI is English; 55 Chromium locale packs are dead weight.
+electronLanguages:
+  - en
+  - en-GB
+
+# The PyInstaller engine (scripts/build-engine.mjs) rides along outside the asar,
+# at <resources>/engine/, where src/main/paths.ts looks for it.
+extraResources:
+  - from: ../packaging/dist/live-captions
+    to: engine
+    filter:
+      - "**/*"
+
+publish:
+  provider: github
+  owner: bhujmandir
+  repo: live-captions
+  releaseType: draft
+
+# Stable releases also carry beta.yml, so a machine on the beta channel still
+# sees a stable release that is newer than its beta.
+generateUpdatesFilesForAllChannels: true
+
+# ── Windows: per-user NSIS, no admin rights needed ───────────────────────────
+win:
+  target:
+    - target: nsis
+      arch: [x64]
+  icon: build/icon.ico
+  artifactName: Live-Captions-Setup-${version}.${ext}
+  # Unsigned when WIN_CSC_LINK / CSC_LINK are absent (the release workflow warns).
+  signAndEditExecutable: true
+
+nsis:
+  oneClick: true
+  perMachine: false
+  allowElevation: false
+  createDesktopShortcut: always
+  createStartMenuShortcut: true
+  shortcutName: Live Captions
+  runAfterFinish: true
+  # The engine's data (keys, rules, profiles) lives in its own folder and must
+  # survive an uninstall/reinstall on the hall PC.
+  deleteAppDataOnUninstall: false
+  installerIcon: build/icon.ico
+  uninstallerIcon: build/icon.ico
+
+# ── macOS: dmg + zip (the zip is what electron-updater installs) ─────────────
+mac:
+  target:
+    - dmg
+    - zip
+  icon: build/icon.icns
+  category: public.app-category.video
+  artifactName: Live-Captions-${version}-mac-${arch}.${ext}
+  minimumSystemVersion: "12.0"
+  hardenedRuntime: true
+  entitlements: build/entitlements.mac.plist
+  entitlementsInherit: build/entitlements.mac.inherit.plist
+  # notarize is left unset: electron-builder notarizes when APPLE_ID /
+  # APPLE_APP_SPECIFIC_PASSWORD / APPLE_TEAM_ID are set and skips with a
+  # warning otherwise. The release workflow passes -c.mac.identity=- (ad-hoc)
+  # when there is no certificate.
+  extendInfo:
+    NSMicrophoneUsageDescription: >-
+      Live Captions listens to the hall microphone to turn the spoken katha into
+      captions on screen.
+    LSApplicationCategoryType: public.app-category.video
+
+dmg:
+  artifactName: Live-Captions-${version}-mac-${arch}.${ext}
+  title: Live Captions ${version}
+
+# ── Linux: AppImage + deb ────────────────────────────────────────────────────
+linux:
+  target:
+    - AppImage
+    - deb
+  icon: build/icons
+  category: AudioVideo
+  executableName: live-captions-desktop
+  artifactName: Live-Captions-${version}-linux-${arch}.${ext}
+  synopsis: Live captions for the hall
+  description: Gujarati speech in, English captions on screen, for a live video feed.
+  maintainer: Bhuj Mandir
+
+deb:
+  # Electron's own runtime libraries (electron-builder's defaults, with the
+  # Ubuntu 24.04 "t64" names as alternatives). Nothing for the engine: PortAudio,
+  # libasound and the ALSA config are bundled inside it, and
+  # `node scripts/dist.mjs --linux-docker` proves it on a bare ubuntu:22.04.
+  depends:
+    - libgtk-3-0 | libgtk-3-0t64
+    - libnotify4
+    - libnss3
+    - libxss1
+    - libxtst6
+    - xdg-utils
+    - libatspi2.0-0 | libatspi2.0-0t64
+    - libuuid1
+    - libsecret-1-0
+  recommends:
+    - libappindicator3-1
+  packageCategory: sound
+  priority: optional

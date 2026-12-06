@@ -1,0 +1,68 @@
+# Build context for packaging/linux.Dockerfile (BuildKit reads <Dockerfile>.dockerignore).
+#
+# An allowlist: everything is left out, then exactly what the build reads is let
+# back in. Keys (.env), operator data and caption logs (a caption log is a
+# transcript of what was said in a temple), host build output and any local tool
+# folders therefore never reach the image, without having to be named here.
+# A new file the build needs has to be added below, or the container build fails
+# on it, which is the safe way round.
+*
+
+# The engine
+!pyproject.toml
+!uv.lock
+!version.py
+!app_config.py
+!live_captions.py
+!glossary.json
+!profiles.builtin.json
+!rules.starter.json
+!overlay-gate.example.json
+!tools/__init__.py
+!tools/vmix/__init__.py
+!tools/vmix/overlay_gate.py
+
+# The operator UI and overlay (web/dist is rebuilt inside)
+!web/index.html
+!web/package.json
+!web/pnpm-lock.yaml
+!web/pnpm-workspace.yaml
+!web/postcss.config.js
+!web/tailwind.config.ts
+!web/tsconfig.json
+!web/vite.config.ts
+!web/src
+
+# The desktop shell
+!desktop/package.json
+!desktop/pnpm-lock.yaml
+!desktop/pnpm-workspace.yaml
+!desktop/.npmrc
+!desktop/electron-builder.yml
+!desktop/eslint.config.mjs
+!desktop/tsconfig.json
+!desktop/src
+!desktop/scripts
+!desktop/test
+!desktop/build
+
+# The build itself
+!packaging/live-captions.spec
+!packaging/rthook_portaudio_linux.py
+!scripts
+
+# Secrets and operator data: never in the image, even inside a folder let in
+# above (later lines win). Keys belong in .env, which is never let in.
+**/.env
+**/.env.*
+**/*.key
+**/*.pem
+**/gcp-*.json
+**/.gcp-*.json
+**/secrets.json
+**/config.json
+**/outputs.json
+**/vod-jobs.json
+**/overlay-gate.json
+**/logs
+**/data

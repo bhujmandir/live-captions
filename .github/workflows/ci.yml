@@ -1,0 +1,112 @@
+# Both suites, the web build and the desktop shell's checks, on every push and PR.
+# No network calls to speech services, no API keys, no audio device: the suites
+# are built not to need them (AGENTS.md).
+
+name: CI
+
+on:
+  push:
+    branches: ["**"]
+    tags-ignore: ["v*"]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  # One Python for CI and releases, so a green CI means the release builds on the same one.
+  UV_PYTHON: "3.12"
+
+jobs:
+  python:
+    name: Python tests
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v5
+      - uses: astral-sh/setup-uv@v6
+      - name: PortAudio (sounddevice loads it at import on Linux)
+        run: sudo apt-get update && sudo apt-get install -y libportaudio2
+      - name: pytest
+        run: uv run --extra dev pytest -q
+
+  web:
+    name: Web tests and build
+    runs-on: ubuntu-22.04
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v5
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+      - run: pnpm install --frozen-lockfile
+      - run: npx vitest run
+      - run: pnpm build
+
+  desktop:
+    name: Desktop shell typecheck, lint, test, bundle
+    runs-on: ubuntu-22.04
+    defaults:
+      run:
+        working-directory: desktop
+    steps:
+      - uses: actions/checkout@v5
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: desktop/pnpm-lock.yaml
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm typecheck
+      - run: pnpm lint
+      # Unit tests of the shell's pure modules (port-holder parsers, classification).
+      - run: pnpm test
+      - run: pnpm build
+      - name: Versions agree in all four files
+        working-directory: .
+        run: node scripts/check-version.mjs
+
+  engine:
+    # The promise to end users is "nothing to install": build-engine.mjs runs the
+    # frozen engine with no inherited environment, an empty PATH (no Python, no
+    # uv) and a throwaway HOME, on every OS. On Linux it also proves PortAudio
+    # is loaded from the bundle, then runs the CLI archive on a bare ubuntu:22.04
+    # (no Python, no PortAudio, no ALSA config).
+    name: Engine builds, runs self-contained (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, windows-latest, macos-15]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+      - name: Linux build dependencies (bundled into the engine, not needed by users)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libportaudio2 binutils
+      # No uv preinstalled: --yes fetches it into .tools/ (checksum-verified), as on a builder's machine.
+      - name: Build and smoke-test the engine
+        env:
+          COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
+        run: node scripts/build-engine.mjs --rebuild-web --yes --archive
+      - name: CLI archive runs on a bare ubuntu:22.04
+        if: runner.os == 'Linux'
+        run: node scripts/check-bare-linux.mjs packaging/dist/live-captions-cli-*-linux-x64.tar.gz
