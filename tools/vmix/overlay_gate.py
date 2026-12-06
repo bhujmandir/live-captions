@@ -126,11 +126,13 @@ DEFAULTS = Settings()
 # docs/adr/0002 freezes the names already deployed: the URL lives in a vMix preset,
 # not in this repo, so none of them is ever renamed. It allows NEW names, and
 # `profile` is one: `?overlay=1&profile=hall` names a caption profile kept on
-# the captions server (docs/how-it-works.md, "Overlay profiles").
+# the captions server (docs/how-it-works.md, "Overlay profiles"). `bgimage` and
+# `bgfit` name a background picture from the server's library and how it fills
+# the frame; both are new names, added beside the frozen ones.
 OVERLAY_URL_VOCABULARY = frozenset({
     "overlay", "lines", "area", "block", "noblock", "fs", "fw", "bg", "ff",
     "fit", "tbg", "panel", "ailabel", "dwell", "maxdwell", "clearafter", "scale",
-    "profile",
+    "profile", "bgimage", "bgfit",
 })
 
 # A caption profile's name, as the captions server accepts it

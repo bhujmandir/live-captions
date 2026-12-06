@@ -15,6 +15,7 @@ import {
   applyProfile, profileSettings, resolveSettings, parseInlinedProfile, readInlinedProfile,
   overlayProfile, buildProfileUrl, isValidProfileName, PROFILE_KEYS, CAPTION_FONTS,
   type Settings, type InlinedProfile,
+  backgroundUrl, isBackgroundName, overlayTakesAppliedProfile, settingsForAppliedProfile,
 } from "./settings";
 
 describe("importing without a browser", () => {
@@ -484,6 +485,7 @@ describe("caption profiles", () => {
       lines: 3, areaX: 101, areaY: 202, areaW: 1303, areaH: 404,
       blockEnabled: false, blockX: 505, blockY: 606, blockW: 707, blockH: 88,
       fontSize: 63, fontWeight: 700, fontFamily: "georgia", bg: "#123456",
+      bgImage: "0123456789abcdef.jpg", bgImageFit: "contain",
       overlayFitWidth: true, textBgOpacity: 0.6, panelFixed: false, aiLabel: false,
       lineMinDwellSec: 2.5, captionMaxDwellSec: 33,
     };
@@ -615,5 +617,61 @@ describe("caption profiles", () => {
     for (const ok of ["hall", "a", "0", "side-screen-2", "a".repeat(32)]) expect(isValidProfileName(ok), ok).toBe(true);
     for (const bad of ["", "-hall", "Hall", "hall_1", "hall 1", "a".repeat(33), "../x", "hall/x"])
       expect(isValidProfileName(bad), bad).toBe(false);
+  });
+});
+
+describe("background pictures", () => {
+  const NAME = "0123456789abcdef.png";
+
+  it("default to none, covering the frame", () => {
+    expect(DEFAULTS.bgImage).toBe("");
+    expect(DEFAULTS.bgImageFit).toBe("cover");
+  });
+
+  it("are accepted from a profile only as a library name", () => {
+    expect(applyProfile(DEFAULTS, { bgImage: NAME, bgImageFit: "contain" }))
+      .toMatchObject({ bgImage: NAME, bgImageFit: "contain" });
+    expect(applyProfile({ ...DEFAULTS, bgImage: NAME }, { bgImage: "" }).bgImage).toBe("");
+    for (const bad of ["http://example.com/x.png", "../x.png", "/backgrounds/" + NAME, 5, null, "x.gif"]) {
+      expect(applyProfile(DEFAULTS, { bgImage: bad } as any).bgImage, String(bad)).toBe("");
+    }
+    expect(applyProfile(DEFAULTS, { bgImageFit: "stretch" } as any).bgImageFit).toBe("cover");
+  });
+
+  it("round-trip through the long overlay URL, and stay out of it when unset", () => {
+    const url = buildOverlayUrl({ ...DEFAULTS, bgImage: NAME, bgImageFit: "contain" }, "http://x");
+    const back = applyOverlayParams({ ...DEFAULTS }, new URLSearchParams(url.split("?")[1]));
+    expect([back.bgImage, back.bgImageFit]).toEqual([NAME, "contain"]);
+    const plain = new URLSearchParams(buildOverlayUrl(DEFAULTS, "http://x").split("?")[1]);
+    expect(plain.has("bgimage")).toBe(false);
+    expect(applyOverlayParams(DEFAULTS, new URLSearchParams("bgimage=..%2Fx.png")).bgImage).toBe("");
+  });
+
+  it("are served from the engine that served the page", () => {
+    expect(backgroundUrl(NAME)).toBe(`/backgrounds/${NAME}`);
+    expect(isBackgroundName(NAME)).toBe(true);
+    expect(isBackgroundName("0123456789ABCDEF.png")).toBe(false);
+  });
+});
+
+describe("a profile applied with Apply now", () => {
+  it("reaches an overlay showing that profile, and no other", () => {
+    expect(overlayTakesAppliedProfile({ name: "hall" }, { name: "hall", found: true }, false)).toBe(true);
+    expect(overlayTakesAppliedProfile({ name: "hall" }, { name: "side", found: true }, false)).toBe(false);
+    expect(overlayTakesAppliedProfile({ name: "hall" }, null, true)).toBe(false);
+  });
+
+  it("as the hall default, also reaches an overlay whose URL named no profile", () => {
+    expect(overlayTakesAppliedProfile({ name: "hall", default: true }, null, true)).toBe(true);
+    // A URL that named a different profile keeps it.
+    expect(overlayTakesAppliedProfile({ name: "hall", default: true }, { name: "side", found: true }, false))
+      .toBe(false);
+  });
+
+  it("shows the defaults, the profile, then the overlay's own URL, never stored settings", () => {
+    const s = settingsForAppliedProfile("hall", "saved", { fontSize: 70, lines: 3 }, new URLSearchParams("fs=90"));
+    expect(s.fontSize).toBe(90);
+    expect(s.lines).toBe(3);
+    expect(s.areaX).toBe(DEFAULTS.areaX);
   });
 });

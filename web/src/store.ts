@@ -1,8 +1,12 @@
 import { create, type StateCreator } from "zustand";
 import type { Feed, Rule, TranscriptEntry, AppConfig, LogRow, LinkState, LinkReason, Connection } from "./types";
-import { loadSettings, saveSettings, type Settings, inferLayoutPreset, PRESETS, DEFAULTS } from "./settings";
+import {
+  loadSettings, saveSettings, type Settings, type ProfileSettings, inferLayoutPreset, PRESETS, DEFAULTS,
+  PROFILE_KEYS,
+} from "./settings";
+import { effectiveProfile, loadProfileInto } from "./profile-editor";
 import { api } from "./api";
-import { params, readStored } from "./env";
+import { params, readStored, writeStored } from "./env";
 import { splitIntoLines, estimateCharsPerLine } from "./fit";
 
 // Single Zustand store — small enough that the whole app reads from it
@@ -162,8 +166,18 @@ type State = {
   activeRect: "area" | "block" | null;
   // Bounded undo stack — only stable commits (drag-end, scrub-end,
   // toolbar field commits) push entries here so transient mid-drag
-  // updates don't pollute history.
+  // updates don't pollute history. Each entry is the state BEFORE a change.
   settingsHistory: Settings[];
+  // Undone states, for redo. Emptied by any new change.
+  settingsFuture: Settings[];
+  // The settings as of the last commit: what an undo returns to.
+  settingsCommitted: Settings;
+  // The caption profile the Appearance page is editing, and what is saved in
+  // it (as an overlay would see it). `settings` is the working copy; the
+  // difference between the two is "unsaved changes". Null until a profile is
+  // opened — on first use the page opens one without touching the working copy.
+  editingProfile: string | null;
+  profileBaseline: ProfileSettings | null;
 
   // Actions
   applyConfig: (cfg: AppConfig) => void;
@@ -210,7 +224,32 @@ type State = {
   setActiveRect: (r: "area" | "block" | null) => void;
   commitSettings: () => void;       // push current settings to undo stack
   undoSettings: () => void;
+  redoSettings: () => void;
+  // Settings replaced wholesale, not stored: an overlay taking a profile the
+  // desk applied with Apply now. On an overlay saveSettings() is a no-op anyway.
+  replaceSettings: (s: Settings) => void;
+  // Open profile `name` for editing. `load` puts its settings on the stage;
+  // `keep` leaves the working copy alone (so it shows as unsaved changes).
+  openProfile: (name: string, raw: Record<string, unknown> | null, mode: "load" | "keep") => void;
+  // The working copy was saved as `name` (raw = what the server now holds).
+  markProfileSaved: (name: string, raw: Record<string, unknown> | null) => void;
+  // Forget the open profile (it was deleted).
+  closeProfile: () => void;
 };
+
+/** `current` with the display settings (the profile keys and preset) of `from`. */
+function withDisplayOf(current: Settings, from: Settings): Settings {
+  const out: Settings = { ...current, layoutPreset: from.layoutPreset };
+  for (const k of PROFILE_KEYS) (out as any)[k] = from[k];
+  return out;
+}
+
+function sameDisplay(a: Settings, b: Settings): boolean {
+  return PROFILE_KEYS.every((k) => a[k] === b[k]);
+}
+
+/** Where the Appearance page remembers which profile it was editing. */
+export const EDITING_PROFILE_KEY = "appearance-profile";
 
 // How long after the last finished caption before the screen is cleared.
 //
@@ -431,6 +470,13 @@ export const captionStore: StateCreator<State> = (set, get) => ({
   tab: "live",
   debugOpen: false,
   settings: _initialSettings,
+  settingsFuture: [],
+  settingsCommitted: _initialSettings,
+  editingProfile: (() => {
+    const v = readStored(EDITING_PROFILE_KEY);
+    return v && /^[a-z0-9][a-z0-9-]{0,31}$/.test(v) ? v : null;
+  })(),
+  profileBaseline: null,
   activeRect: null,
   settingsHistory: [],
 
@@ -735,19 +781,68 @@ export const captionStore: StateCreator<State> = (set, get) => ({
     });
   },
   setActiveRect: (r) => set({ activeRect: r }),
+  // 🔴 Each history entry is the state BEFORE a change. It used to push the
+  // state AFTER, so the first Undo restored what was already on screen and
+  // did nothing, and every later one was one step behind.
   commitSettings: () => set((st) => {
-    // Cap the undo stack at 20 entries — the operator isn't going to
-    // hand-step further than that, and unbounded growth eats memory.
-    const next = [...st.settingsHistory, st.settings];
-    if (next.length > 20) next.shift();
-    return { settingsHistory: next };
+    if (sameDisplay(st.settings, st.settingsCommitted)) return { settingsCommitted: st.settings };
+    // Cap the undo stack at 50 entries; unbounded growth eats memory.
+    const next = [...st.settingsHistory, st.settingsCommitted];
+    if (next.length > 50) next.shift();
+    return { settingsHistory: next, settingsCommitted: st.settings, settingsFuture: [] };
   }),
+  // Undo and redo move the DISPLAY settings only. The language pair and the
+  // speech settings change elsewhere (the Live page, the server's config), and
+  // an Undo on the Appearance page must never put the hall on the wrong language.
   undoSettings: () => set((st) => {
+    // An uncommitted change (mid-drag) is undone first, back to the last commit.
+    if (!sameDisplay(st.settings, st.settingsCommitted)) {
+      const back = withDisplayOf(st.settings, st.settingsCommitted);
+      saveSettings(back);
+      return { settings: back, settingsCommitted: back, settingsFuture: [st.settings, ...st.settingsFuture] };
+    }
     if (!st.settingsHistory.length) return {};
     const next = [...st.settingsHistory];
-    const prev = next.pop()!;
+    const prev = withDisplayOf(st.settings, next.pop()!);
     saveSettings(prev);
-    return { settings: prev, settingsHistory: next };
+    return {
+      settings: prev, settingsCommitted: prev, settingsHistory: next,
+      settingsFuture: [st.settings, ...st.settingsFuture].slice(0, 50),
+    };
+  }),
+  redoSettings: () => set((st) => {
+    if (!st.settingsFuture.length) return {};
+    const [head, ...rest] = st.settingsFuture;
+    const nextState = withDisplayOf(st.settings, head);
+    saveSettings(nextState);
+    return {
+      settings: nextState, settingsCommitted: nextState, settingsFuture: rest,
+      settingsHistory: [...st.settingsHistory, st.settings].slice(-50),
+    };
+  }),
+  replaceSettings: (s) => set(() => {
+    saveSettings(s);
+    return { settings: s, settingsCommitted: s };
+  }),
+  openProfile: (name, raw, mode) => set((st) => {
+    writeStored(EDITING_PROFILE_KEY, name);
+    const baseline = effectiveProfile(raw);
+    if (mode === "keep") return { editingProfile: name, profileBaseline: baseline };
+    const next = loadProfileInto(st.settings, raw);
+    saveSettings(next);
+    // A different profile is a different document: its undo history is its own.
+    return {
+      editingProfile: name, profileBaseline: baseline,
+      settings: next, settingsCommitted: next, settingsHistory: [], settingsFuture: [],
+    };
+  }),
+  markProfileSaved: (name, raw) => set(() => {
+    writeStored(EDITING_PROFILE_KEY, name);
+    return { editingProfile: name, profileBaseline: effectiveProfile(raw) };
+  }),
+  closeProfile: () => set(() => {
+    writeStored(EDITING_PROFILE_KEY, "");
+    return { editingProfile: null, profileBaseline: null };
   }),
 });
 

@@ -49,6 +49,22 @@ for a machine with no screen. The design and every interface between the parts a
   nothing was reading. On Python 3.10/3.11 the stop itself could be lost, and with a live mic the
   session would then never finish. The lag-watchdog test that had failed since it was added now
   passes.
+- **The Appearance page is rebuilt around editing a profile.** A profile picker sits at the
+  top with an "Unsaved" bar (Save, Discard; Save as new, Rename, Revert or Delete in a menu),
+  so nothing reaches the hall until it is saved. Switching with unsaved edits asks first. The
+  stage stays in view while scrolling, shows sample text laid out by the real line splitter,
+  and can sit on a checker, dark, bright or picture backdrop.
+- **Apply now.** Save still never moves a running overlay. A separate Apply now button puts
+  the saved profile on every open overlay showing it, at once, and says how many overlays that
+  is before it is confirmed.
+- **A hall default.** One profile can be the default that the plain vMix URL
+  (`/?overlay=1`, no `profile=`) loads, so the preset follows the desk with nobody at vMix.
+  With no default the page is served exactly as before.
+- **Background pictures.** Upload PNG, JPEG or WebP pictures once and choose one per profile
+  (cover or contain), with new overlay parameters `bgimage` and `bgfit` beside the frozen ones.
+- **Fixed: the first Undo on the Appearance page did nothing.** History recorded the state
+  after each change instead of before it. Undo now takes one press, Redo exists, and neither
+  moves the language pair.
 - **Fixed: a long computer name crashed the engine at start.** The mDNS advert used the
   hostname in a name that zeroconf caps at 63 bytes, and its refusal escaped the server. The
   name is now shortened (with a hash, so it stays unique), and any failure of the advert is a
@@ -68,6 +84,10 @@ for a machine with no screen. The design and every interface between the parts a
   sender fix above. Replay a recording through it before the hall relies on it.
 - The overlay has still never run in vMix's Chromium 51 from this build. Check preview before
   program.
+- **Apply now, the hall default and background pictures were checked only in desktop
+  Chrome on macOS**, against a local engine with several overlay tabs open. Not in vMix, not in
+  Chromium 51 and not on Windows. Before relying on Apply now in a hall, apply once with the
+  overlay on preview and watch it change.
 
 ---
 

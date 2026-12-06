@@ -163,6 +163,13 @@ def profiles_dir() -> Path:
     return d / "profiles"
 
 
+def backgrounds_dir() -> Path:
+    """The background picture library, beside the saved profiles that use it:
+    `data/backgrounds/` in a source checkout, `backgrounds/` in the data dir
+    everywhere else."""
+    return profiles_dir().parent / "backgrounds"
+
+
 def config_path() -> Path:
     return data_dir() / CONFIG_FILENAME
 

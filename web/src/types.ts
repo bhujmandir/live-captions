@@ -138,6 +138,10 @@ export type WsMsg =
   | { type: "session_saved"; jsonl?: string; srt?: string; jsonl_url?: string | null; srt_url?: string | null }
   | { type: "log_snapshot"; logs: LogRow[] }
   | { type: "log";          record: LogRow }
+  // A profile the desk applied with Apply now: the SAVED settings, for the overlays
+  // showing it (and, for the hall default, those whose URL named no profile).
+  | { type: "profile_apply"; name: string; source: "builtin" | "saved" | "modified" | null;
+       settings: Record<string, unknown> | null; default?: boolean }
   ;
 
 // One caption profile as GET /api/profiles returns it. `source` says where
@@ -151,7 +155,19 @@ export type ProfileEntry = {
   saved_at: string | null;
 };
 
-export type ProfileDeleteResult = { deleted: string; reverted_to_builtin: boolean };
+export type ProfileDeleteResult = {
+  deleted: string;
+  reverted_to_builtin: boolean;
+  // The deleted profile was the hall default, and is not any more.
+  cleared_default?: boolean;
+};
+
+export type ProfileList = { profiles: ProfileEntry[]; default?: string | null };
+
+export type ProfileApplyResult = { name: string; default: boolean; surfaces: number };
+
+// One picture in the background library (`/api/backgrounds`).
+export type BackgroundEntry = { name: string; url: string; size: number | null };
 
 // The slice of GET /api/overlay-status the operator UI reads. The endpoint
 // returns much more; only what is typed here is relied on, and all of it is

@@ -202,14 +202,16 @@ async def test_delete_a_saved_profile(client, profiles):
     await client.put("/api/profiles/side", json={"settings": FULL})
     r = await client.delete("/api/profiles/side")
     assert r.status == 200
-    assert await r.json() == {"deleted": "side", "reverted_to_builtin": False}
+    assert await r.json() == {"deleted": "side", "reverted_to_builtin": False,
+                              "cleared_default": False}
     assert (await client.get("/api/profiles/side")).status == 404
 
 
 async def test_delete_a_modified_builtin_reverts_it(client):
     await client.put("/api/profiles/hall", json={"settings": {"lines": 5}})
     r = await client.delete("/api/profiles/hall")
-    assert await r.json() == {"deleted": "hall", "reverted_to_builtin": True}
+    assert await r.json() == {"deleted": "hall", "reverted_to_builtin": True,
+                              "cleared_default": False}
     hall = await (await client.get("/api/profiles/hall")).json()
     assert hall["source"] == "builtin" and hall["settings"] == BUILTINS["hall"]
 

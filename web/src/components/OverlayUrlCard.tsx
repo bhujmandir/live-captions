@@ -34,21 +34,26 @@ export function OverlayUrlCard({
 }) {
   const settings = useStore((s) => s.settings);
   const [profiles, setProfiles] = useState<ProfileEntry[] | null>(null);
+  const [defaultName, setDefaultName] = useState<string | null>(null);
   const [choice, setChoice] = useState<string>(initialProfile ?? "");
   const [copied, setCopied] = useState(false);
   const [manual, setManual] = useState(false);
 
   useEffect(() => {
     api.listProfiles()
-      .then((r) => setProfiles(Array.isArray(r.profiles) ? r.profiles : []))
+      .then((r) => {
+        setProfiles(Array.isArray(r.profiles) ? r.profiles : []);
+        setDefaultName(typeof r.default === "string" ? r.default : null);
+      })
       .catch(() => setProfiles([]));
   }, []);
 
   useEffect(() => {
     if (choice || profiles === null) return;
     const names = profiles.map((p) => p.name);
-    setChoice(names.includes("hall") ? "hall" : names[0] ?? LAYOUT);
-  }, [profiles, choice]);
+    setChoice(defaultName && names.includes(defaultName) ? defaultName
+      : names.includes("hall") ? "hall" : names[0] ?? LAYOUT);
+  }, [profiles, choice, defaultName]);
 
   useEffect(() => {
     if (initialProfile) setChoice(initialProfile);
@@ -87,7 +92,7 @@ export function OverlayUrlCard({
         >
           {(profiles ?? []).map((p) => (
             <option key={p.name} value={p.name}>
-              Profile: {p.name}{p.source === "modified" ? " (modified)" : ""}
+              Profile: {p.name}{p.source === "modified" ? " (modified)" : ""}{p.name === defaultName ? " · hall default" : ""}
             </option>
           ))}
           <option value={LAYOUT}>This page's current layout</option>
@@ -112,6 +117,11 @@ export function OverlayUrlCard({
         </p>
       )}
       {manual && <p className="text-2xs text-fgMuted">This browser would not copy. The URL is selected: press Ctrl+C or Cmd+C.</p>}
+      {choice && choice === defaultName && (
+        <p className="text-2xs text-fgSubtle">
+          This is the hall default, so vMix's plain overlay URL (<span className="font-mono">/?overlay=1</span>) shows it too.
+        </p>
+      )}
       {offPort !== null && <PortWarning port={offPort} className={compact ? "px-3 py-2.5" : undefined} />}
     </div>
   );

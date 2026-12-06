@@ -1,9 +1,9 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useStore } from "@/store";
 import { OfflineNotice } from "@/components/OfflineNotice";
 import { isOverlay, overlayProfile } from "@/settings";
 import {
-  fontStackFor, textPanelCss, panelHeight, panelRadius,
+  fontStackFor, textPanelCss, panelHeight, panelRadius, backgroundUrl,
   PANEL_PADDING_X, PANEL_PADDING_Y,
 } from "@/settings";
 import {
@@ -63,6 +63,13 @@ type Props = {
    * already draws both rectangles itself, with handles, via `DraggableRect`.
    */
   desk?: boolean;
+  /**
+   * Text to lay out as captions while none are live, so the Appearance page
+   * shows the look being edited rather than an empty box. Desk only: the hall
+   * screen never shows anything but captions. Cut into lines by the same
+   * splitter real captions use, so it wraps exactly as they would.
+   */
+  sampleText?: string;
 };
 
 export const AI_LABEL_TEXT = "AI-generated subtitles";
@@ -70,7 +77,7 @@ export const AI_LABEL_TEXT = "AI-generated subtitles";
 const AI_LABEL_RIGHT_PX = 60;
 const AI_LABEL_BOTTOM_PX = 14;
 
-export function CaptionRenderer({ stageScale, desk = false }: Props) {
+export function CaptionRenderer({ stageScale, desk = false, sampleText }: Props) {
   const settings         = useStore((s) => s.settings);
   const visibleLines     = useStore((s) => s.visibleLines);
   const partialActive    = useStore((s) => s.partialActive);
@@ -80,6 +87,8 @@ export function CaptionRenderer({ stageScale, desk = false }: Props) {
   const setLineSplitter  = useStore((s) => s.setLineSplitter);
   const setMaxVisibleLines = useStore((s) => s.setMaxVisibleLines);
   const lineCharBudget   = useStore((s) => s.lineCharBudget);
+  // The splitter, kept here too so the desk preview can lay out sample text.
+  const [sampleSplit, setSampleSplit] = useState<((text: string) => string[]) | null>(null);
   const linesDropped     = useStore((s) => s.linesDropped);
   const queuedCount      = useStore((s) => s.lineQueue.length);
   // The two OFF-SCREEN rows, as text rather than as counts: the third line,
@@ -260,12 +269,14 @@ export function CaptionRenderer({ stageScale, desk = false }: Props) {
     };
 
     setLineSplitter(split);
+    setSampleSplit(() => split);
     // Keep the character budget roughly right too, since it is what the store
     // falls back to if this ever fails to install. Per LINE now.
     setLineCharBudget(estimateCharsPerLine(textWidth, settings.fontSize));
 
     return () => {
       setLineSplitter(null);
+      setSampleSplit(null);
       if (probe.parentNode) probe.parentNode.removeChild(probe);
     };
   }, [textWidth, settings.fontSize, settings.fontWeight, settings.fontFamily,
@@ -273,6 +284,14 @@ export function CaptionRenderer({ stageScale, desk = false }: Props) {
 
   const areaRef   = useRef<HTMLDivElement | null>(null);
   const columnRef = useRef<HTMLDivElement | null>(null);
+
+  // Sample lines for the desk preview, shown only while nothing is live.
+  const sampleLines = useMemo(
+    () => (desk && sampleText && sampleSplit ? sampleSplit(sampleText).slice(0, maxLines) : null),
+    [desk, sampleText, sampleSplit, maxLines],
+  );
+  const usingSample = sampleLines !== null && visibleLines.length === 0;
+  const shownLines = usingSample ? sampleLines! : visibleLines;
 
   // What the column is showing, decided once per CHANGE of the lines rather
   // than once per render.
@@ -289,14 +308,17 @@ export function CaptionRenderer({ stageScale, desk = false }: Props) {
   // would find nothing new and blank the departing line out from under the
   // animation. Snapshotting on change is stable through both.
   const [scroll, setScroll] = useState<{ lines: string[]; departed: string; entered: boolean }>(
-    { lines: visibleLines, departed: "", entered: false },
+    { lines: shownLines, departed: "", entered: false },
   );
-  if (scroll.lines !== visibleLines) {
+  if (scroll.lines !== shownLines) {
     // Only a line LEAVING the top slides the column. A line landing in an
     // empty row while the screen fills moves nothing, and a trim, a clear or a
     // resize repositions without pretending it was speech. The rule is in
-    // `fit.ts` → `scrollStep()`, under test.
-    setScroll({ lines: visibleLines, ...scrollStep(scroll.lines, visibleLines) });
+    // `fit.ts` → `scrollStep()`, under test. Sample text re-laid out for a new
+    // size is not speech either, so it never slides.
+    setScroll(usingSample || scroll.lines === sampleLines
+      ? { lines: shownLines, departed: "", entered: false }
+      : { lines: shownLines, ...scrollStep(scroll.lines, shownLines) });
   }
 
   const lineBox = settings.fontSize * LINE_HEIGHT;
@@ -352,8 +374,18 @@ export function CaptionRenderer({ stageScale, desk = false }: Props) {
     col.style.transform = `translateY(${-lineBox}px)`;
   }, [scroll, lineBox]);
 
-  // Background — transparent (default, PP keys it out) or a solid color.
+  // Background — transparent (default, PP keys it out) or a solid color,
+  // with an optional picture from the library over it. Longhand properties
+  // only: every one is in Chromium 51, which draws the hall overlay.
   const stageBg = settings.bg === "transparent" || !settings.bg ? "transparent" : settings.bg;
+  const stagePicture = settings.bgImage
+    ? {
+        backgroundImage: `url("${backgroundUrl(settings.bgImage)}")`,
+        backgroundSize: settings.bgImageFit === "contain" ? "contain" : "cover",
+        backgroundPosition: "center center",
+        backgroundRepeat: "no-repeat",
+      }
+    : null;
 
 
   // The departed line rides at the top so it has somewhere to go, and the
@@ -398,7 +430,8 @@ export function CaptionRenderer({ stageScale, desk = false }: Props) {
         width: 1920, height: 1080,
         transform: `scale(${stageScale})`,
         transformOrigin: "top left",
-        background: stageBg,
+        backgroundColor: stageBg,
+        ...stagePicture,
         pointerEvents: "none",
       }}
     >

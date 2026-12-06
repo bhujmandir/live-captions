@@ -928,10 +928,42 @@ existing vocabulary changes.
   paint, with no second request to fail or to race the first render, which in vMix's Chromium
   51 is the one that is composited. The JSON is escaped so nothing in a profile can close the
   script tag. Without `profile=` the page is the file, byte for byte, as before.
-- **Next load only.** That page is served `Cache-Control: no-store`, so a profile re-saved at
-  the desk is what the next load of the overlay gets. A page already showing is not pushed the
-  change, on purpose: the hall's look does not change under the sabha mid-line because someone
-  pressed Save.
+- **Next load only, unless applied.** That page is served `Cache-Control: no-store`, so a
+  profile re-saved at the desk is what the next load of the overlay gets. A page already
+  showing is not pushed the change by Save, on purpose: the hall's look does not change under
+  the sabha mid-line because someone pressed Save. The one exception is deliberate and
+  separate: **Apply now** (`POST /api/profiles/{name}/apply`) broadcasts
+  `{type: "profile_apply", name, source, settings, default}` on the WebSocket, and an overlay
+  showing that profile replaces its settings with it (defaults, then the profile, then its own
+  URL parameters, the same precedence as a load). What is sent is the **saved** profile from
+  disk, never the desk's unsaved edits, so an applied overlay shows exactly what a reload would.
+  The desk's button names how many live overlays it will change before it is confirmed, and
+  never fires on Save. It says "overlays", not "on air": the server sees which overlay pages
+  are open, not which vMix output carries them.
+- **The hall default.** The vMix preset is `/?overlay=1` with no `profile=`, and nobody edits
+  it. `PUT /api/profile-default {name}` writes `data/profiles/_default.json`; while one is set,
+  that plain URL is served with the default inlined (`via: "default"`), so the preset follows
+  the desk without anyone touching vMix. With no default, or a default that no longer exists,
+  the page is the file byte for byte, as before (and `profile_warnings` names the missing
+  one). Deleting the default profile clears the default (`cleared_default` in the response).
+  A `profile_apply` with `default: true` also reaches overlays whose URL names no profile,
+  including ones loaded before any default was set.
+- **Background pictures.** A profile can put a picture behind the captions: `bgImage` (a
+  library name) and `bgImageFit` (`cover` or `contain`); `bg` is still the colour around a
+  `contain` picture. The URL parameters `bgimage` and `bgfit` are new names beside the frozen
+  ones. The library is `/api/backgrounds` (GET, multipart POST, DELETE) with files served at
+  `/backgrounds/<name>` from `data/backgrounds/`. Names are the first 16 hex characters of the
+  file's sha256 plus its type, so a name never changes meaning; the type is read from the
+  file's first bytes (PNG, JPEG, WebP only), and uploads are capped at 20 MB and 100 pictures.
+  Removing a picture a saved profile still uses is refused with 409 and the profiles' names.
+  The overlay draws it with longhand `background-*` properties only, for Chromium 51.
+- **Editing at the desk.** The Appearance page edits one profile at a time: the working copy
+  is local to that page until **Save**; "Unsaved" names what differs from the saved profile
+  (compared as an overlay would show them, so a partial profile is not "changed" by its
+  defaults); Save as new, Rename, Revert / Delete and the hall default are in its menu. Undo and
+  redo move display settings only, never the language pair, and restart for each profile
+  opened. The stage backdrop (checker, dark, bright or a library picture) is the desk's alone
+  and never reaches a profile.
 - **A missing profile is a desk problem, not a hall one.** An unknown or malformed name serves
   the page with `found: false`, and the overlay renders its defaults: a caption in the default
   layout beats a blank or a warning on the hall screen. The server logs the name, the surface

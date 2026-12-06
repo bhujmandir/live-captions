@@ -22,6 +22,7 @@ import asyncio
 import base64
 import collections
 import contextlib
+import hashlib
 import inspect
 import json
 import logging
@@ -6105,6 +6106,10 @@ def _describe_profile_warnings(surfaces: list[dict]) -> list[str]:
     anything any more, and a warning about it would be noise.
     """
     out = []
+    default = _read_default_profile_name()
+    if default is not None and _profile_entry(default) is None:
+        out.append(f"The hall default profile '{default}' does not exist — overlay "
+                   "URLs without profile= are showing their stored layout.")
     for s in surfaces:
         p = s.get("profile")
         if not isinstance(p, dict) or p.get("found") is not False or s.get("stale"):
@@ -6139,6 +6144,11 @@ PROFILES_DIR          = app_config.profiles_dir()
 
 PROFILE_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
 
+# A background's name is its content hash and type, chosen by the server. So a
+# name is safe to put in a path or a URL as it stands, the same picture
+# uploaded twice is one file, and a name can be cached for ever.
+BACKGROUND_NAME_RE = re.compile(r"^[0-9a-f]{16}\.(png|jpg|webp)$")
+
 # The allowlist: every key a profile may carry, as (kind, min, max). These are
 # the overlay's own Settings field names (web/src/settings.ts), and the ranges
 # are the ones the overlay clamps its URL parameters to. Anything else is
@@ -6167,6 +6177,16 @@ _PROFILE_FIELDS: dict[str, tuple[str, float | None, float | None]] = {
     "aiLabel":            ("bool",   None, None),
     "lineMinDwellSec":    ("number", 0.25, 10),
     "captionMaxDwellSec": ("number", 1,    120),
+    # A picture from the background library (`/backgrounds/<name>`), or "" for
+    # none. Only a library name: never a URL, so a profile cannot point the
+    # hall screen at something on the internet or elsewhere on disk.
+    "bgImage":            ("bgimage", None, None),
+    "bgImageFit":         ("choice", None, None),
+}
+
+# The allowed values of each "choice" field above.
+_PROFILE_CHOICES: dict[str, tuple[str, ...]] = {
+    "bgImageFit": ("cover", "contain"),
 }
 
 
@@ -6199,6 +6219,15 @@ def _validate_profile_settings(settings) -> dict:
             # True is an int in Python and 1 is truthy in JS: neither is a bool.
             if type(value) is not bool:
                 raise ProfileError(f"'{key}' must be true or false, not {value!r}")
+        elif kind == "bgimage":
+            if not isinstance(value, str) or (value and not BACKGROUND_NAME_RE.match(value)):
+                raise ProfileError(f"'{key}' must be a background from the library, "
+                                   f"or empty for none, not {str(value)[:80]!r}")
+        elif kind == "choice":
+            allowed = _PROFILE_CHOICES[key]
+            if value not in allowed:
+                raise ProfileError(f"'{key}' must be one of {', '.join(allowed)}, "
+                                   f"not {str(value)[:80]!r}")
         elif kind == "str":
             if not isinstance(value, str):
                 raise ProfileError(f"'{key}' must be a string")
@@ -6362,8 +6391,10 @@ def _profile_name_or_400(request: web.Request) -> str:
 
 
 async def handle_profiles_list(request: web.Request):
-    """GET /api/profiles — every profile, built-in and saved, by name."""
-    return web.json_response({"profiles": _list_profiles()})
+    """GET /api/profiles — every profile, built-in and saved, by name, and
+    which one (if any) the hall default is."""
+    return web.json_response({"profiles": _list_profiles(),
+                              "default": _read_default_profile_name()})
 
 
 async def handle_profile_get(request: web.Request):
@@ -6424,7 +6455,310 @@ async def handle_profile_delete(request: web.Request):
         return web.json_response({"error": f"could not delete: {e}"}, status=500)
     log.info(f"profiles: deleted saved {name!r}"
              + (" — the built-in shows through again" if is_builtin else ""))
-    return web.json_response({"deleted": name, "reverted_to_builtin": is_builtin})
+    # A default that names nothing would leave the plain overlay URL asking for
+    # a profile that is not there. Clearing it puts that URL back on exactly
+    # what it showed before there was a default.
+    cleared_default = False
+    if not is_builtin and _read_default_profile_name() == name:
+        try:
+            _write_default_profile_name(None)
+            cleared_default = True
+        except OSError as e:
+            log.error(f"profiles: deleted {name!r} but could not clear it as the "
+                      f"hall default: {e!r}")
+    return web.json_response({"deleted": name, "reverted_to_builtin": is_builtin,
+                              "cleared_default": cleared_default})
+
+
+# ── The hall default ─────────────────────────────────────────────────────
+#
+# The overlay URL in the hall's vMix preset is `/?overlay=1`, with no
+# `profile=`, and changing it costs a person at that PC (ADR 0002). The
+# default is the profile that URL gets. It is OFF until someone sets it: with
+# no default, an overlay URL without `profile=` is served exactly as it always
+# was, byte for byte, and reads its layout from the browser's storage.
+#
+# Kept as `_default.json` beside the saved profiles. The leading underscore is
+# not a legal profile name, so it can never be listed or loaded as one.
+
+def _default_profile_path() -> Path:
+    return PROFILES_DIR / "_default.json"
+
+
+def _read_default_profile_name() -> str | None:
+    """The hall default's name, or None. Never raises: an unreadable file is
+    logged and read as no default, which is the behaviour from before there
+    was one."""
+    path = _default_profile_path()
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as e:
+        log.error(f"profiles: hall default {path} unreadable "
+                  f"({type(e).__name__}: {e}) — no default")
+        return None
+    name = raw.get("name") if isinstance(raw, dict) else None
+    if not isinstance(name, str) or not PROFILE_NAME_RE.match(name):
+        log.error(f"profiles: hall default {path} names no valid profile — no default")
+        return None
+    return name
+
+
+def _write_default_profile_name(name: str | None) -> None:
+    """Set (atomically) or clear the hall default."""
+    path = _default_profile_path()
+    if name is None:
+        with contextlib.suppress(FileNotFoundError):
+            path.unlink()
+        log.info("profiles: hall default cleared — overlay URLs without "
+                 "profile= read their stored layout again")
+        return
+    PROFILES_DIR.mkdir(parents=True, exist_ok=True)
+    stamp = _dt.datetime.now(_dt.timezone.utc).isoformat(timespec="seconds")
+    fd, tmp = tempfile.mkstemp(dir=PROFILES_DIR, prefix="._default.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(json.dumps({"name": name, "set_at": stamp}, indent=2))
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
+    log.info(f"profiles: hall default is now {name!r} — overlay URLs without "
+             "profile= load it from their next load")
+
+
+async def handle_profile_default_get(request: web.Request):
+    """GET /api/profile-default — {"name": the hall default, or null}."""
+    return web.json_response({"name": _read_default_profile_name()})
+
+
+async def handle_profile_default_put(request: web.Request):
+    """PUT /api/profile-default {"name": "hall" | null} — set or clear it.
+    The profile must exist: a default that names nothing is refused here
+    rather than discovered on the hall screen."""
+    try:
+        body = await request.json()
+    except Exception:
+        return web.json_response({"error": "body is not JSON"}, status=400)
+    if not isinstance(body, dict) or "name" not in body:
+        return web.json_response({"error": "body must be {\"name\": \"...\" | null}"},
+                                 status=400)
+    name = body["name"]
+    if name is not None:
+        try:
+            _check_profile_name(name)
+        except ProfileError as e:
+            return web.json_response({"error": str(e)}, status=400)
+        if _profile_entry(name) is None:
+            return web.json_response({"error": f"no profile called '{name}'"}, status=404)
+    try:
+        _write_default_profile_name(name)
+    except OSError as e:
+        log.error(f"profiles: could not set the hall default: {e!r}")
+        return web.json_response({"error": f"could not save: {e}"}, status=500)
+    return web.json_response({"name": name})
+
+
+def _live_overlay_surfaces() -> list[tuple[str, dict]]:
+    """(surface, report) for every hall-side caption surface heard from
+    recently. Operator pages report too; they are not screens anyone reads."""
+    now = time.time()
+    return [(k, r) for k, r in _overlay_reports.items()
+            if k.startswith("overlay-") and (now - r.get("at", 0)) <= OVERLAY_STALE_AFTER_SEC]
+
+
+def _surfaces_showing(name: str, is_default: bool) -> int:
+    """How many live overlays an apply of `name` would change: those on that
+    profile, plus, for the hall default, those on no profile at all."""
+    n = 0
+    for _surface, r in _live_overlay_surfaces():
+        p = r.get("profile")
+        if isinstance(p, dict) and p.get("name") == name:
+            n += 1
+        elif p is None and is_default:
+            n += 1
+    return n
+
+
+async def handle_profile_apply(request: web.Request):
+    """POST /api/profiles/{name}/apply — put the SAVED profile on every overlay
+    showing it, now, rather than on its next load.
+
+    🔴 Deliberate and separate from saving. A running overlay keeps its look
+    until it reloads, so that pressing Save never moves the hall screen
+    mid-line; this is the one way to change it on purpose. What is sent is
+    what is on disk, never the desk's unsaved edits, so the hall shows
+    nothing that a reload would not also show.
+
+    Overlays on the hall default that were loaded with no profile pick it up
+    too: setting a default and applying it is how the plain vMix URL is moved
+    without anyone touching vMix.
+    """
+    name = _profile_name_or_400(request)
+    entry = _profile_entry(name)
+    if entry is None:
+        return web.json_response({"error": f"no profile called '{name}'"}, status=404)
+    is_default = _read_default_profile_name() == name
+    broadcaster: Broadcaster = request.app["broadcaster"]
+    await broadcaster.send({
+        "type":     "profile_apply",
+        "name":     name,
+        "source":   entry["source"],
+        "settings": entry["settings"],
+        "default":  is_default,
+    })
+    n = _surfaces_showing(name, is_default)
+    log.info(f"profiles: applied {name!r} on air"
+             + (" (the hall default)" if is_default else "")
+             + f" — {n} live overlay(s) on it")
+    return web.json_response({"name": name, "default": is_default, "surfaces": n})
+
+
+# ── Background pictures ──────────────────────────────────────────────────
+#
+# A small library of pictures a profile can put behind the captions
+# (`bgImage`). Uploaded from the Appearance page, kept in the data dir, served
+# at `/backgrounds/<name>` where the overlay can load them. Names are content
+# hashes, so a name never changes meaning and can be cached for ever.
+
+BACKGROUNDS_DIR = app_config.backgrounds_dir()
+BACKGROUND_MAX_BYTES = 20 * 1024 * 1024
+BACKGROUND_MAX_COUNT = 100
+
+
+def _background_type(head: bytes) -> str | None:
+    """The file extension for a PNG, JPEG or WebP, by its first bytes, else
+    None. The browser's word for the type (and the file name) is not trusted:
+    these three are what every Chromium the overlay runs in can draw."""
+    if head.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "png"
+    if head.startswith(b"\xff\xd8\xff"):
+        return "jpg"
+    if len(head) >= 12 and head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+        return "webp"
+    return None
+
+
+def _background_entry(path: Path) -> dict:
+    try:
+        size = path.stat().st_size
+    except OSError:
+        size = None
+    return {"name": path.name, "url": f"/backgrounds/{path.name}", "size": size}
+
+
+def _list_backgrounds() -> list[dict]:
+    try:
+        files = [p for p in BACKGROUNDS_DIR.iterdir()
+                 if p.is_file() and BACKGROUND_NAME_RE.match(p.name)]
+    except OSError:
+        return []
+    files.sort(key=lambda p: p.stat().st_mtime if p.exists() else 0, reverse=True)
+    return [_background_entry(p) for p in files]
+
+
+def _profiles_using_background(name: str) -> list[str]:
+    return [e["name"] for e in _list_profiles()
+            if e.get("settings", {}).get("bgImage") == name]
+
+
+async def handle_backgrounds_list(request: web.Request):
+    """GET /api/backgrounds — the library, newest first."""
+    return web.json_response({"backgrounds": _list_backgrounds()})
+
+
+async def handle_background_upload(request: web.Request):
+    """POST /api/backgrounds — multipart `file`: a PNG, JPEG or WebP up to
+    20 MB. Returns the library entry. The same picture twice is one file."""
+    try:
+        reader = await request.multipart()
+        field = await reader.next()
+        while field is not None and getattr(field, "name", None) != "file":
+            field = await reader.next()
+    except Exception:
+        return web.json_response({"error": "expected a multipart upload with a 'file' part"},
+                                 status=400)
+    if field is None:
+        return web.json_response({"error": "missing 'file' part"}, status=400)
+    data = bytearray()
+    while True:
+        chunk = await field.read_chunk(64 * 1024)
+        if not chunk:
+            break
+        data += chunk
+        if len(data) > BACKGROUND_MAX_BYTES:
+            return web.json_response(
+                {"error": f"that picture is over {BACKGROUND_MAX_BYTES // (1024 * 1024)} MB; "
+                          "export it smaller (1920×1080 is all the overlay draws)"},
+                status=413)
+    ext = _background_type(bytes(data[:16]))
+    if ext is None:
+        return web.json_response(
+            {"error": "that is not a PNG, JPEG or WebP picture"}, status=415)
+    name = f"{hashlib.sha256(data).hexdigest()[:16]}.{ext}"
+    path = BACKGROUNDS_DIR / name
+    if not path.exists():
+        if len(_list_backgrounds()) >= BACKGROUND_MAX_COUNT:
+            return web.json_response(
+                {"error": f"the library already holds {BACKGROUND_MAX_COUNT} pictures; "
+                          "remove some first"}, status=409)
+        try:
+            BACKGROUNDS_DIR.mkdir(parents=True, exist_ok=True)
+            fd, tmp = tempfile.mkstemp(dir=BACKGROUNDS_DIR, prefix=".upload.", suffix=".tmp")
+            try:
+                with os.fdopen(fd, "wb") as f:
+                    f.write(data)
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(tmp, path)
+            except BaseException:
+                with contextlib.suppress(OSError):
+                    os.unlink(tmp)
+                raise
+        except OSError as e:
+            log.error(f"backgrounds: could not save an upload: {e!r}")
+            return web.json_response({"error": f"could not save: {e}"}, status=500)
+        log.info(f"backgrounds: added {name} ({len(data)} bytes)")
+    return web.json_response(_background_entry(path))
+
+
+async def handle_background_delete(request: web.Request):
+    """DELETE /api/backgrounds/{name}. Refused (409) while a profile uses it,
+    naming the profiles: a hall screen whose picture vanished would show the
+    colour behind it with no word to anyone."""
+    name = request.match_info.get("name", "")
+    if not BACKGROUND_NAME_RE.match(name):
+        return web.json_response({"error": "not a background name"}, status=400)
+    users = _profiles_using_background(name)
+    if users:
+        return web.json_response(
+            {"error": f"used by {', '.join(users)}; choose another background there first",
+             "profiles": users}, status=409)
+    try:
+        (BACKGROUNDS_DIR / name).unlink()
+    except FileNotFoundError:
+        return web.json_response({"error": "no such background"}, status=404)
+    except OSError as e:
+        return web.json_response({"error": f"could not delete: {e}"}, status=500)
+    log.info(f"backgrounds: removed {name}")
+    return web.json_response({"deleted": name})
+
+
+async def handle_background_file(request: web.Request):
+    """GET /backgrounds/{name} — the picture itself, for the overlay and the
+    desk. Content-addressed, so cached for a year."""
+    name = request.match_info.get("name", "")
+    if not BACKGROUND_NAME_RE.match(name):
+        raise web.HTTPNotFound()
+    path = BACKGROUNDS_DIR / name
+    if not path.is_file():
+        raise web.HTTPNotFound()
+    return web.FileResponse(path, headers={
+        "Cache-Control": "public, max-age=31536000, immutable"})
 
 
 def _caption_profile_payload(raw_name: str) -> dict:
@@ -6487,9 +6821,23 @@ async def _spa_index_response(request: web.Request, index_path: Path):
     load rather than on whenever vMix's browser decides its cache is stale.
     """
     q = request.query
-    if q.get("overlay") != "1" or "profile" not in q:
+    if q.get("overlay") != "1":
         return web.FileResponse(index_path)
-    payload = _caption_profile_payload(q.get("profile", ""))
+    if "profile" in q:
+        payload = _caption_profile_payload(q.get("profile", ""))
+    else:
+        # No profile named: the hall default, when one is set and exists.
+        # Otherwise the file exactly as before defaults existed, so the page
+        # reads its stored layout — never the defaults by surprise.
+        default = _read_default_profile_name()
+        if default is None:
+            return web.FileResponse(index_path)
+        payload = _caption_profile_payload(default)
+        if not payload["found"]:
+            log.warning(f"overlay without profile=: the hall default {default!r} "
+                        "is missing — serving the stored layout as before")
+            return web.FileResponse(index_path)
+        payload["via"] = "default"
     try:
         html = index_path.read_text(encoding="utf-8")
         html = _inline_caption_profile(html, payload)
@@ -7090,6 +7438,13 @@ async def main(args):
     app.router.add_get("/api/profiles/{name}",         handle_profile_get)
     app.router.add_put("/api/profiles/{name}",         handle_profile_put)
     app.router.add_delete("/api/profiles/{name}",      handle_profile_delete)
+    app.router.add_post("/api/profiles/{name}/apply",  handle_profile_apply)
+    app.router.add_get("/api/profile-default",         handle_profile_default_get)
+    app.router.add_put("/api/profile-default",         handle_profile_default_put)
+    app.router.add_get("/api/backgrounds",             handle_backgrounds_list)
+    app.router.add_post("/api/backgrounds",            handle_background_upload)
+    app.router.add_delete("/api/backgrounds/{name}",   handle_background_delete)
+    app.router.add_get("/backgrounds/{name}",          handle_background_file)
     app.router.add_post("/api/upload-audio",           handle_upload_audio)
     app.router.add_get("/api/sessions",                handle_sessions_list)
     app.router.add_get("/api/sessions/{sid}",          handle_session_get)

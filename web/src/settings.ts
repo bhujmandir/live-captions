@@ -23,6 +23,13 @@ export type Settings = {
   fontSize: number; fontWeight: number;
   fontFamily: string;               // matches a CAPTION_FONTS id below
   bg: string;                       // "transparent" or a CSS color
+  // A picture from the background library, drawn over `bg` across the whole
+  // 1920×1080 stage, or "" for none. A library NAME (`/backgrounds/<name>`),
+  // never a URL: the server picks the names and refuses anything else.
+  bgImage: string;
+  // How the picture meets a frame of another shape: fill it and crop
+  // ("cover"), or show all of it ("contain", with `bg` around it).
+  bgImageFit: "cover" | "contain";
   // Language pair (Sarvam Saaras source/target). The server derives the
   // pipeline (translate vs transcribe + Mayura) from these two.
   source: string; target: string;
@@ -125,6 +132,8 @@ export const DEFAULTS: Settings = {
   fontSize: 56, fontWeight: 500,
   fontFamily: "system",
   bg: "transparent",
+  bgImage: "",
+  bgImageFit: "cover",
   source: "gu-IN", target: "en-IN",
   layoutPreset: "medium",
   // ON by default, at 25%. The panel is part of the display, not an extra
@@ -332,7 +341,7 @@ export const PROFILE_KEYS = [
   "lines",
   "areaX", "areaY", "areaW", "areaH",
   "blockEnabled", "blockX", "blockY", "blockW", "blockH",
-  "fontSize", "fontWeight", "fontFamily", "bg",
+  "fontSize", "fontWeight", "fontFamily", "bg", "bgImage", "bgImageFit",
   "overlayFitWidth", "textBgOpacity", "panelFixed", "aiLabel",
   "lineMinDwellSec", "captionMaxDwellSec",
 ] as const;
@@ -347,6 +356,9 @@ export type InlinedProfile = {
   found: boolean;
   source: ProfileSource | null;
   settings: Record<string, unknown> | null;
+  // "default" when the URL named no profile and the server gave it the hall
+  // default. Absent when the URL named this profile itself.
+  via?: "default";
 };
 
 /** What a surface reports about its profile: which one it asked for, and whether it got it. */
@@ -359,6 +371,22 @@ export function isValidProfileName(name: string): boolean {
   return PROFILE_NAME_RE.test(name);
 }
 
+/** A background library name: a content hash and a type. Same as the server. */
+export const BACKGROUND_NAME_RE = /^[0-9a-f]{16}\.(png|jpg|webp)$/;
+
+export function isBackgroundName(name: string): boolean {
+  return BACKGROUND_NAME_RE.test(name);
+}
+
+/**
+ * Where a library picture is served. Relative, so it resolves against the
+ * engine that served the page: the overlay, the desk, and `pnpm dev` (which
+ * proxies it) all load it from the same place.
+ */
+export function backgroundUrl(name: string): string {
+  return `/backgrounds/${encodeURIComponent(name)}`;
+}
+
 // Per-key acceptance rule. The ranges are the ones `applyOverlayParams` clamps
 // to, so a profile can express exactly what a URL can and nothing it cannot.
 type ProfileRule =
@@ -368,7 +396,9 @@ type ProfileRule =
   | { kind: "extent" }         // a finite number above zero — a width or height
   | { kind: "bool" }
   | { kind: "font" }
-  | { kind: "css" };
+  | { kind: "css" }
+  | { kind: "picture" }        // a background library name, or "" for none
+  | { kind: "fit" };
 
 // `Record<ProfileKey, …>` so a key added to PROFILE_KEYS without a rule is a
 // type error, not a setting that is silently never applied.
@@ -387,6 +417,8 @@ const PROFILE_RULES: Record<ProfileKey, ProfileRule> = {
   fontWeight:         { kind: "int", lo: 100, hi: 900 },
   fontFamily:         { kind: "font" },
   bg:                 { kind: "css" },
+  bgImage:            { kind: "picture" },
+  bgImageFit:         { kind: "fit" },
   overlayFitWidth:    { kind: "bool" },
   textBgOpacity:      { kind: "num", lo: 0, hi: 1 },
   panelFixed:         { kind: "bool" },
@@ -421,6 +453,10 @@ function acceptProfileValue(key: ProfileKey, v: unknown): unknown {
       return typeof v === "string" && CAPTION_FONTS.some((f) => f.id === v) ? v : undefined;
     case "css":
       return typeof v === "string" && v.trim() !== "" ? v : undefined;
+    case "picture":
+      return typeof v === "string" && (v === "" || isBackgroundName(v)) ? v : undefined;
+    case "fit":
+      return v === "cover" || v === "contain" ? v : undefined;
   }
 }
 
@@ -489,7 +525,9 @@ export function parseInlinedProfile(raw: unknown): InlinedProfile | null {
     ? r.source : null;
   const settings = r.settings && typeof r.settings === "object" && !Array.isArray(r.settings)
     ? r.settings as Record<string, unknown> : null;
-  return { name: r.name, found: r.found === true && settings !== null, source, settings };
+  const out: InlinedProfile = { name: r.name, found: r.found === true && settings !== null, source, settings };
+  if (r.via === "default") out.via = "default";
+  return out;
 }
 
 /**
@@ -517,11 +555,48 @@ export function readInlinedProfile(): InlinedProfile | null {
   return asked ? { name: asked, found: false, source: null, settings: null } : null;
 }
 
-/** What this surface reports to /api/overlay-report: which profile, and whether it was found. */
-export const overlayProfile: ProfileStatus = (() => {
+/**
+ * What this surface reports to /api/overlay-report: which profile, and whether
+ * it was found. `let` because applying a profile from the desk (`profile_apply`)
+ * changes it; read it at the moment of use, never copy it.
+ */
+export let overlayProfile: ProfileStatus = (() => {
   const p = readInlinedProfile();
   return p ? { name: p.name, found: p.found } : null;
 })();
+
+/** True when this overlay's URL named no profile itself. */
+export const overlayUrlNamesNoProfile = !params().has("profile");
+
+/**
+ * Should this overlay take a profile that the desk applied with Apply now?
+ *
+ * Yes when it is showing that profile, and, for the hall default, when its
+ * URL named no profile at all: that is the plain vMix URL, and moving it is
+ * what a default is for. Pure so the rule can be asserted off a browser.
+ */
+export function overlayTakesAppliedProfile(
+  msg: { name: string; default?: boolean },
+  current: ProfileStatus,
+  urlNamesNoProfile: boolean,
+): boolean {
+  if (current && current.name === msg.name) return true;
+  return msg.default === true && urlNamesNoProfile;
+}
+
+/** The settings an overlay shows once `profile` is applied: defaults, the profile, then its own URL. */
+export function settingsForAppliedProfile(
+  name: string,
+  source: ProfileSource | null,
+  profile: Record<string, unknown> | null,
+  qp: URLSearchParams,
+): Settings {
+  return resolveSettings(null, { name, found: profile !== null, source, settings: profile }, qp);
+}
+
+export function markOverlayProfile(name: string): void {
+  overlayProfile = { name, found: true };
+}
 
 /** The short overlay URL for a profile — what goes into the vMix browser input. */
 export function buildProfileUrl(name: string, base?: string): string {
@@ -566,6 +641,13 @@ export function applyOverlayParams(base: Settings, qp: URLSearchParams): Setting
   if (qp.has("fs")) s.fontSize   = clampInt(qp.get("fs"), 8, 200, s.fontSize);
   if (qp.has("fw")) s.fontWeight = clampInt(qp.get("fw"), 100, 900, s.fontWeight);
   if (qp.has("bg")) s.bg = qp.get("bg") || s.bg;
+  if (qp.has("bgimage")) {
+    const name = qp.get("bgimage") || "";
+    if (name === "" || isBackgroundName(name)) s.bgImage = name;
+  }
+  if (qp.get("bgfit") === "cover" || qp.get("bgfit") === "contain") {
+    s.bgImageFit = qp.get("bgfit") as Settings["bgImageFit"];
+  }
   if (qp.has("ff")) {
     const id = qp.get("ff") || "";
     if (CAPTION_FONTS.some((f) => f.id === id)) s.fontFamily = id;
@@ -608,6 +690,11 @@ export function buildOverlayUrl(s: Settings, base?: string): string {
   p.set("fs", String(s.fontSize));
   p.set("fw", String(s.fontWeight));
   if (s.bg && s.bg !== "transparent") p.set("bg", s.bg);
+  // New parameters, named for what they mean (ADR 0002 freezes only the old).
+  if (s.bgImage) {
+    p.set("bgimage", s.bgImage);
+    p.set("bgfit", s.bgImageFit);
+  }
   if (s.fontFamily && s.fontFamily !== DEFAULTS.fontFamily) p.set("ff", s.fontFamily);
   if (s.overlayFitWidth) p.set("fit", "width");
   // 🔴 ALWAYS emitted, both of them, including the off state.

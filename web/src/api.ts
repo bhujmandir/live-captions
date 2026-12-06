@@ -1,8 +1,14 @@
 import type {
   Feed, Rule, AudioDevice, WsMsg, SessionMeta, SessionDetail, AppConfig,
-  ProfileEntry, ProfileDeleteResult, OverlayStatus,
+  ProfileEntry, ProfileDeleteResult, OverlayStatus, ProfileList, ProfileApplyResult,
+  BackgroundEntry,
 } from "./types";
 import { useStore } from "./store";
+import {
+  isOverlay, overlayProfile, overlayUrlNamesNoProfile, overlayTakesAppliedProfile,
+  settingsForAppliedProfile, markOverlayProfile,
+} from "./settings";
+import { params } from "./env";
 
 // Single WebSocket, reconnects automatically on close.
 
@@ -104,7 +110,27 @@ export function handleWsMessage(
     case "log":
       st.pushLog(msg.record);
       break;
+    case "profile_apply":
+      // The desk pressed "Apply now". Only an overlay acts on it, and only
+      // one showing that profile: the operator's own pages keep what they are
+      // editing. The settings replace the overlay's in memory; nothing is
+      // stored, as nothing on an overlay ever is.
+      if (applyOnThisSurface(msg)) {
+        st.replaceSettings(settingsForAppliedProfile(
+          msg.name, msg.source ?? null, msg.settings ?? null, params(),
+        ));
+        markOverlayProfile(msg.name);
+      }
+      break;
   }
+}
+
+// Overridable so a test can play an overlay without a browser URL.
+export let applyOnThisSurface = (msg: { name: string; default?: boolean }): boolean =>
+  isOverlay && overlayTakesAppliedProfile(msg, overlayProfile, overlayUrlNamesNoProfile);
+
+export function setApplyOnThisSurfaceForTest(fn: typeof applyOnThisSurface): void {
+  applyOnThisSurface = fn;
 }
 
 // ── REST helpers ────────────────────────────────────────────────────
@@ -202,12 +228,30 @@ export const api = {
   // Caption profiles — named display settings an overlay loads with
   // `?overlay=1&profile=<name>`. Saved on the server, applied by the page on
   // its next load (no live push).
-  listProfiles:  () => jget<{ profiles: ProfileEntry[] }>("/api/profiles"),
+  listProfiles:  () => jget<ProfileList>("/api/profiles"),
   getProfile:    (name: string) => jget<ProfileEntry>(`/api/profiles/${encodeURIComponent(name)}`),
   saveProfile:   (name: string, settings: Record<string, unknown>) =>
                     jput<ProfileEntry>(`/api/profiles/${encodeURIComponent(name)}`, { settings }),
   deleteProfile: (name: string) =>
                     jdelete<ProfileDeleteResult>(`/api/profiles/${encodeURIComponent(name)}`),
+  // Put the SAVED profile on the overlays showing it, now.
+  applyProfile:  (name: string) =>
+                    jpost<ProfileApplyResult>(`/api/profiles/${encodeURIComponent(name)}/apply`),
+  // The profile an overlay URL without `profile=` gets; null for none.
+  setDefaultProfile: (name: string | null) =>
+                    jput<{ name: string | null }>("/api/profile-default", { name }),
+
+  // Background picture library.
+  listBackgrounds:  () => jget<{ backgrounds: BackgroundEntry[] }>("/api/backgrounds"),
+  uploadBackground: async (file: File): Promise<BackgroundEntry> => {
+    const fd = new FormData();
+    fd.append("file", file, file.name);
+    const r = await fetch("/api/backgrounds", { method: "POST", body: fd });
+    if (!r.ok) throw new Error(await r.text());
+    return r.json();
+  },
+  deleteBackground: (name: string) =>
+                    jdelete<{ deleted: string }>(`/api/backgrounds/${encodeURIComponent(name)}`),
 
   // What every caption surface reports it is showing, plus profile warnings.
   overlayStatus: () => jget<OverlayStatus>("/api/overlay-status"),

@@ -6,7 +6,7 @@ import path from "path";
 
 // The React UI is served from the Python backend at / in production
 // (live_captions.py mounts web/dist there as an SPA). In dev mode the
-// proxy below forwards /api, /ws, and /results to the running backend
+// proxy below forwards /api, /ws, /results and /backgrounds to the running backend
 // on port 8765 so `pnpm dev` works without CORS. Point it elsewhere with
 // CAPTIONS_ENGINE, e.g. `CAPTIONS_ENGINE=http://localhost:8792 pnpm dev`.
 const ENGINE    = (process.env.CAPTIONS_ENGINE || "http://localhost:8765").replace(/\/$/, "");
@@ -54,6 +54,7 @@ export default defineConfig({
       "/api":     { target: ENGINE,    changeOrigin: true },
       "/ws":      { target: ENGINE_WS, ws: true },
       "/results": { target: ENGINE,    changeOrigin: true },
+      "/backgrounds": { target: ENGINE, changeOrigin: true },
     },
   },
   // Tests run under plain node, with no jsdom and no browser.
