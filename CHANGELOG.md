@@ -1,4 +1,72 @@
-# Unreleased: Gemini-only mode (experimental, untested live)
+# 1.0.0 (December 2026): a desktop application, with tagged releases
+
+Live Captions installs like any other program on Windows, macOS and Linux. Nothing needs
+installing first: no Python, no `.env`, no command line. The same engine also ships on its own
+for a machine with no screen. The design and every interface between the parts are in
+[`docs/desktop-architecture.md`](docs/desktop-architecture.md); how to cut a release is
+[`docs/releasing.md`](docs/releasing.md).
+
+| | Before | Now |
+|---|---|---|
+| Installing | clone, `deploy.ps1` / `deploy.sh`, Homebrew or uv, portaudio | one installer per OS; the Python engine and its audio library are inside it |
+| Configuring | edit `.env` by hand | a first-run setup and **Preferences**, generated from one list of every setting, with a Test button for each key; `live-captions config` on a headless machine |
+| Keys | plain text in `.env` | the system keychain (a file only the user can read where there is none) |
+| Staying up | a scheduled task and a hidden PowerShell window | the app starts at login, closing its window does not stop the captions, quitting while captions are on asks first, a crashed engine restarts with backoff |
+| Updating | `git pull` at the PC | offered from GitHub Releases, never installed while captions are on |
+| Releasing | none | a `vX.Y.Z` tag builds every platform in GitHub Actions into a draft release; `node scripts/dist.mjs` builds one machine's installers anywhere |
+
+### What changed
+
+- **The desktop shell** (`desktop/`, Electron) supervises the engine. It attaches to an engine
+  that is already running rather than fighting it for port 8765, and the engine outlives the
+  window: a crashed or closed window never takes the captions with it.
+- **The engine** is `live_captions.py`, frozen by PyInstaller, unchanged in what it does. New:
+  `app_config.py` (every setting described once, saved settings applied before the engine reads
+  any), `/api/app` and `/api/settings*`, and the subcommands `serve`, `config`, `doctor`,
+  `devices`, `migrate`, `overlay-gate`, `version`. A bare `live-captions` and the old flags still
+  mean `serve`, so the hall PC's logon task is unaffected. Settings and shutdown can only be
+  changed from the machine itself unless `ALLOW_REMOTE_ADMIN=on`.
+- **The operator page is redesigned**: a sidebar and a status strip that names the server link,
+  the speech link, capturing and the overlays separately, and never claims anything is on air.
+  It also has one primary Start captions action, a first-run setup and a Preferences screen.
+  Operator screens load lazily, so the overlay's own script halved (344 KB to 177 KB).
+- **The overlay is unchanged**: its URL and parameters (ADR 0002), its Chromium 51 build, and how
+  it renders, compared pixel for pixel against the previous build.
+- **Shutdown no longer waits on the overlay.** Every open socket is closed as "going away", so
+  quitting or updating does not hang for a minute on vMix's connection.
+- **A busy port never stops the app.** If 8765 is taken, the engine starts on the next free port
+  and the app opens as usual. A banner names the program holding 8765 (with an option to stop it),
+  offers Copy overlay URL, and the app moves back to 8765 by itself once it is free and captions
+  are off. While it is elsewhere the banner, the tray and a notification say so, because the vMix
+  preset still points at 8765. The overlay gate follows the port. `live-captions serve` names the
+  holder and suggests a free port (`--port auto` picks one). A port only counts as free when
+  both 127.0.0.1 and 0.0.0.0 bind: on macOS a new engine could otherwise start beside an old one
+  holding 127.0.0.1:8765, and vMix would keep reaching the old one.
+- **Removed: the Reprocess (VOD) tool**, its tab, `/api/vod-jobs*`, `GCP_PROJECT`/`GCS_BUCKET`, and
+  the Google Cloud dependencies.
+- **Fixed: a speech session could keep sending audio after it had ended.** The sender was
+  stopped only after captions in flight had drained, so up to 10 s of speech went into a socket
+  nothing was reading. On Python 3.10/3.11 the stop itself could be lost, and with a live mic the
+  session would then never finish. The lag-watchdog test that had failed since it was added now
+  passes.
+
+### Still not proven
+
+- **Windows has not been built or run.** That covers the installer, the tray, starting at login,
+  the engine surviving the window, and the title bar. The hall OS is the one surface nobody
+  has seen. The same goes for every x64 build and for the release workflow on GitHub.
+- **Nothing is code-signed.** Windows shows SmartScreen; a Mac needs right-click → Open. Some
+  bundled scipy libraries may block Apple notarization.
+- **Updates have never run against a published release.**
+- **No real key has been accepted by the Test button**; only refusals were checked.
+- **Nothing in this release has captioned live audio or a replay**, including the
+  sender fix above. Replay a recording through it before the hall relies on it.
+- The overlay has still never run in vMix's Chromium 51 from this build. Check preview before
+  program.
+
+---
+
+# 1.0.0 also includes: Gemini-only mode (experimental, untested live)
 
 The tool can now run with only a `GEMINI_API_KEY`. `CAPTION_SPEECH=gemini` puts Gemini Live
 where Sarvam Saaras was, through an adapter (`GeminiLiveClient`) that presents Sarvam's

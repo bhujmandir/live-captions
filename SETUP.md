@@ -1,5 +1,11 @@
 # Setting up a new hall PC: a runbook you can follow alone
 
+> **From 1.0.0 a new hall PC is set up with the installer instead**: download
+> `Live-Captions-Setup-<version>.exe` from the latest release, open it, and follow the setup it
+> shows (see the README's *Install*). This runbook is the from-source setup, and what the hall PC
+> runs today until it moves over; its logon task points at these scripts. **The installer has not
+> yet been run on Windows**, so keep this path working until it has been, on the hall PC itself.
+
 This takes a clean Windows PC to working captions, and checks every step before the next. You
 need a PowerShell on the hall PC. You do not need anyone at the keyboard except where a step
 says **needs a person**. Read [`WINDOWS.md`](WINDOWS.md) for *why* anything is the way it is;

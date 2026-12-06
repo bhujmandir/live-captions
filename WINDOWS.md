@@ -1,5 +1,11 @@
 # Windows install & start (mandir PC)
 
+> **From 1.0.0 a new hall PC is set up with the installer instead**: download
+> `Live-Captions-Setup-<version>.exe` from the latest release, open it, and follow the setup it
+> shows (see the README's *Install*). This runbook is the from-source setup, and what the hall PC
+> runs today until it moves over; its logon task points at these scripts. **The installer has not
+> yet been run on Windows**, so keep this path working until it has been, on the hall PC itself.
+
 This is the Windows counterpart to the Quick start in [README.md](README.md#quick-start),
 which uses `deploy.sh` for macOS. **`deploy.sh` and the macOS path are unchanged** — this is a
 parallel path, not a replacement. Nothing in `live_captions.py` is platform-specific: every

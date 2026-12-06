@@ -8,16 +8,20 @@ It was built for a Swaminarayan katha and proven on one — 28 hours of a swami 
 Gujarati, captioned live into a vMix broadcast. Nothing in it is specific to that event.
 It handles 23 Indic languages and English, in any direction.
 
-**You do not need to be a programmer to run this.** You need two accounts, a text editor,
-and about twenty minutes the first time.
+**You do not need to be a programmer to run this.** Download the installer for your computer,
+open it, and a five-minute setup asks for your two keys, your audio input and where the
+captions go. Nothing else needs installing first: no Python, no command line.
 
 ---
 
 ## Contents
 
 - [What you need before you start](#what-you-need-before-you-start)
-- [Quick start — macOS and Linux](#quick-start--macos-and-linux)
-- [Quick start — Windows](#quick-start--windows)
+- [Install](#install)
+- [Running without a screen (CLI only)](#running-without-a-screen-cli-only)
+- [Building the installers](#building-the-installers)
+- [From source — macOS and Linux](#quick-start--macos-and-linux)
+- [From source — Windows](#quick-start--windows)
 - [Stopping it](#stopping-it)
 - [Choosing your translator: Gemini or Mayura](#choosing-your-translator-gemini-or-mayura)
 - [The glossary — the single most important file](#the-glossary--the-single-most-important-file)
@@ -86,6 +90,75 @@ measured bill. In `transcribe` mode the text translator is on top of that (aroun
 products. For a recording of a katha, use a paid (Tier 1 or above) key.
 
 ---
+
+## Install
+
+Download the file for your computer from the
+[latest release](https://github.com/bhujmandir/live-captions/releases/latest):
+
+| Computer | File |
+|---|---|
+| Windows 10/11 | `Live-Captions-Setup-<version>.exe` |
+| Mac (Apple silicon) | `Live-Captions-<version>-mac-arm64.dmg` |
+| Mac (Intel) | `Live-Captions-<version>-mac-x64.dmg` |
+| Linux | `Live-Captions-<version>-linux-x86_64.AppImage`, or `…-linux-amd64.deb` |
+
+Open it and the setup takes you through: bringing settings across from an older install (the
+hall PC), the keys (each with a **Test** button), the audio input and its level, the glossary,
+and the overlay URL for vMix. Everything there can be changed later in **Preferences**.
+
+How the app behaves, because it is not a normal window:
+
+- **Closing the window does not stop the captions.** It goes to the tray (the menu bar on a Mac).
+  The captions keep going until someone stops them on purpose.
+- **Quitting while captions are on asks first**, and says that the hall loses them.
+- **It starts when the computer starts** (Windows by default; a switch in Preferences → Startup).
+- **Updates are offered, never forced, and never installed while captions are on.**
+- The overlay URL is unchanged: `http://127.0.0.1:8765/?overlay=1`, so an existing vMix
+  preset keeps working.
+
+> ⚠️ The installers are **not code-signed yet.** Windows shows a SmartScreen warning (More info →
+> Run anyway); on a Mac, right-click the app → Open the first time. See
+> [`docs/releasing.md`](docs/releasing.md).
+
+## Running without a screen (CLI only)
+
+The same engine ships on its own as `live-captions-cli-<version>-<os>-<arch>` (`.zip` on Windows,
+`.tar.gz` elsewhere), for a machine nobody sits at. Unpack it and:
+
+```bash
+live-captions config set SARVAM_API_KEY -     # paste the key, then Ctrl+D (never on the command line)
+live-captions config set GEMINI_API_KEY -
+live-captions doctor                          # checks keys, audio devices, port, glossary
+live-captions serve                           # operator page at http://<this machine>:8765/
+live-captions config list                     # every setting, where it comes from
+```
+
+Keys go to the system keychain where there is one, otherwise a file only this user can read.
+A real environment variable still overrides anything saved. Settings can also be changed from
+the operator page's Preferences, but only from the machine itself unless `ALLOW_REMOTE_ADMIN=on`.
+
+## Building the installers
+
+Install Node 20+, then from the repository folder:
+
+```bash
+node scripts/dist.mjs                  # installers for this computer, into release/<version>/
+node scripts/dist.mjs --linux-docker   # Linux installers from any computer with Docker
+```
+
+Each computer builds its own operating system's installers (the engine cannot be
+cross-compiled). To build all of them at once, push a version tag and GitHub builds Windows,
+both Macs and Linux, and leaves a draft release. The full procedure is in
+[`docs/releasing.md`](docs/releasing.md).
+
+---
+
+## From source (developers, and the hall PC's existing setup)
+
+The sections below are how this ran before the desktop app, and how the hall PC still runs
+until it moves to the installer: its logon task points at these scripts, so they stay where
+they are.
 
 ## Quick start — macOS and Linux
 
@@ -389,12 +462,12 @@ Open <http://localhost:8765/> without the `?overlay=1`.
 - **Live** — start and stop, pick the microphone, watch the audio level, see captions as they
   go out, flip the language direction mid-session.
 - **Transcript** — everything said so far, with a divider at each direction change.
-- **Rules** — a substitution list applied to every line, for fixing a mishearing the same way
+- **Word rules** — a substitution list applied to every line, for fixing a mishearing the same way
   every time. Different from the glossary: rules are find-and-replace on the output, the
   glossary briefs the translator before it writes.
 - **Outputs** — YouTube CC destinations.
-- **Reprocess** — re-caption a past YouTube broadcast (see `REPROCESS_VOD.md`).
-- **Settings** — caption size, position, how many lines, colours, timing.
+- **Appearance** — caption size, position, how many lines, colours, timing, and caption profiles.
+- **Preferences** — keys, services and every engine setting; in the app, also startup and updates.
 
 **Three states, not two.** The operator page distinguishes *idle* (nothing running) from
 *disconnected* (something broke). A stopped tool never looks like a broken one, and a browser
@@ -404,7 +477,9 @@ tab opened during an outage shows the fault rather than an innocent blank screen
 
 ## Settings
 
-All in `.env`. Copy `.env.template` to get started; every line there is commented.
+In the app, all of these are in **Preferences**, with an explanation of each, and saved for you.
+From the command line, `live-captions config set KEY VALUE`. A source checkout still reads
+`.env`, and any real environment variable overrides what is saved (Preferences shows it locked).
 
 | Setting | Default | What it does |
 |---|---|---|

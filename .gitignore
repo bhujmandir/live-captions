@@ -15,6 +15,10 @@ gcp-*.json
 # them at runtime. Don't track those edits.
 outputs.json
 vod-jobs.json
+# Saved settings, and the key file used where no system keychain works.
+# From a source checkout the data folder IS the checkout, so these land here.
+/config.json
+/secrets.json
 # rules.json is the live word rules, edited from the Rules tab. The tracked
 # starter is rules.starter.json; the server copies it to rules.json on first
 # run, so an update never overwrites a hall's own rules.
@@ -90,3 +94,10 @@ Thumbs.db
 *.swp
 *.swo
 *~
+
+# ── Build outputs and the build toolchain (scripts/dist.mjs) ─────────────
+# release/<version>/ collects every installer and archive a build produced.
+/release/
+# .tools/ holds the uv fetched by dist.mjs, its managed Python, and the build's
+# own virtualenvs. Repo-local so a build touches nothing else on the machine.
+/.tools/
