@@ -167,6 +167,14 @@ function pnpmRun(args, cwd) {
 function electronBuilderArgs() {
   const arch = `--${process.arch}`;
   const env = { ...process.env };
+  // GitHub passes a secret that is not set as an EMPTY string, and
+  // electron-builder reads CSC_LINK="" as a path: it resolves to the working
+  // directory and fails with "desktop not a file". Empty means absent here, so
+  // it must mean absent to electron-builder too.
+  for (const k of ["CSC_LINK", "CSC_KEY_PASSWORD", "WIN_CSC_LINK", "WIN_CSC_KEY_PASSWORD",
+                   "APPLE_ID", "APPLE_APP_SPECIFIC_PASSWORD", "APPLE_TEAM_ID"]) {
+    if (!env[k]) delete env[k];
+  }
   let flags = [];
   if (process.platform === "darwin") {
     flags = ["--mac", arch];

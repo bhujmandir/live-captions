@@ -4,6 +4,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import path from "node:path";
 import {
   AUTO_MOVE_COOLDOWN_MS,
   buildPortStatus,
@@ -205,9 +206,10 @@ test("installed copies: Linux AppImage, /opt, /usr", () => {
 });
 
 test("userData: the real folder only for the installed, packaged app", () => {
+  // path.join, as the code does: on the Windows runner the separator is "\\".
   const appData = "/Users/u/Library/Application Support";
-  assert.equal(userDataDir({ appData, packaged: true, installed: true }), `${appData}/${USER_DATA_NAME}`);
-  assert.equal(userDataDir({ appData, packaged: true, installed: false }), `${appData}/${OTHER_COPY_USER_DATA_NAME}`);
-  assert.equal(userDataDir({ appData, packaged: false, installed: false }), `${appData}/${OTHER_COPY_USER_DATA_NAME}`);
+  assert.equal(userDataDir({ appData, packaged: true, installed: true }), path.join(appData, USER_DATA_NAME));
+  assert.equal(userDataDir({ appData, packaged: true, installed: false }), path.join(appData, OTHER_COPY_USER_DATA_NAME));
+  assert.equal(userDataDir({ appData, packaged: false, installed: false }), path.join(appData, OTHER_COPY_USER_DATA_NAME));
   assert.equal(userDataDir({ appData, packaged: true, installed: true, override: "/scratch/ud" }), "/scratch/ud");
 });
