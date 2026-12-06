@@ -1,6 +1,9 @@
 import { useCallback, useEffect, useState } from "react";
+import { engineOrigin } from "@/engine-origin";
+import { useShell } from "@/shell/app-state";
 import { useStore } from "@/store";
 import { api, apiErrorMessage } from "@/api";
+import { copyText } from "@/desktop";
 import type { ProfileEntry, OverlayStatusSurface } from "@/types";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -8,7 +11,7 @@ import { Badge } from "@/components/ui/badge";
 import {
   applyProfile, profileSettings, buildProfileUrl, isValidProfileName,
 } from "@/settings";
-import { Bookmark, Copy, Check, AlertTriangle, RotateCcw, Trash2, Download, Save } from "lucide-react";
+import { Copy, Check, AlertTriangle, RotateCcw, Trash2, Download, Save } from "lucide-react";
 
 // Caption profiles — named display settings stored on the server, so a vMix
 // browser input can hold `/?overlay=1&profile=hall` instead of a long URL.
@@ -29,9 +32,9 @@ const SOURCE_LABEL: Record<ProfileEntry["source"], string> = {
   saved:    "saved",
   modified: "modified",
 };
-const SOURCE_VARIANT: Record<ProfileEntry["source"], "default" | "success" | "warn"> = {
-  builtin:  "default",
-  saved:    "success",
+const SOURCE_VARIANT: Record<ProfileEntry["source"], "default" | "success" | "warn" | "outline"> = {
+  builtin:  "outline",
+  saved:    "default",
   modified: "warn",
 };
 
@@ -150,13 +153,12 @@ export function ProfilesSection({ active }: { active: boolean }) {
   };
 
   const onCopy = async (profileName: string) => {
-    const url = buildProfileUrl(profileName);
+    const url = buildProfileUrl(profileName, engineOrigin(window.location, useShell.getState().info?.port));
     setManualUrl(null);
-    try {
-      await navigator.clipboard.writeText(url);
+    if (await copyText(url)) {
       setCopied(profileName);
       setTimeout(() => setCopied((c) => (c === profileName ? null : c)), 1500);
-    } catch {
+    } else {
       setManualUrl({ name: profileName, url });
     }
   };
@@ -167,9 +169,7 @@ export function ProfilesSection({ active }: { active: boolean }) {
 
   return (
     <section>
-      <h3 className="flex items-center gap-2 text-xs uppercase tracking-wider text-fgMuted font-semibold mb-3">
-        <Bookmark className="h-3.5 w-3.5" /> Caption profiles
-      </h3>
+      <h2 className="text-sm font-semibold text-fg mb-1">Caption profiles</h2>
       <p className="text-xs text-fgMuted mb-3 leading-relaxed">
         A short overlay URL (<span className="font-mono">?profile=name</span>) that loads a saved
         layout. The overlay reads it when it loads — after saving, reload the vMix input to see it.
@@ -194,12 +194,12 @@ export function ProfilesSection({ active }: { active: boolean }) {
       )}
 
       {profiles && profiles.length > 0 && (
-        <ul className="mb-3 divide-y divide-border rounded-md border border-border">
+        <ul className="mb-3 divide-y divide-line overflow-hidden rounded-lg border border-line bg-surface">
           {profiles.map((p) => {
             const n = inUse(p.name);
             const confirmingDelete = pending?.kind === "delete" && pending.name === p.name;
             return (
-              <li key={p.name} className="px-2 py-1.5">
+              <li key={p.name} className="px-2.5 py-2">
                 <div className="flex items-center gap-1.5">
                   <span className="font-mono text-sm truncate" title={p.name}>{p.name}</span>
                   <Badge variant={SOURCE_VARIANT[p.source] ?? "default"}>
@@ -240,7 +240,7 @@ export function ProfilesSection({ active }: { active: boolean }) {
                         ? `Revert "${p.name}" to its built-in settings?`
                         : `Delete "${p.name}"? An overlay still using it falls back to defaults.`}
                     </span>
-                    <Button size="sm" variant="danger" className="h-7" disabled={busy}
+                    <Button size="sm" variant="dangerSolid" className="h-7" disabled={busy}
                       onClick={() => doDelete(p)}>
                       {p.source === "modified" ? "Revert" : "Delete"}
                     </Button>
@@ -292,7 +292,7 @@ export function ProfilesSection({ active }: { active: boolean }) {
               ? `"${pending.name}" is built in. Save over it? It will show as modified; reverting restores it.`
               : `Overwrite "${pending.name}"? An overlay using it changes on its next reload.`}
           </span>
-          <Button size="sm" variant="danger" className="h-7" disabled={busy}
+          <Button size="sm" variant="dangerSolid" className="h-7" disabled={busy}
             onClick={() => doSave(pending.name)}>
             Overwrite
           </Button>

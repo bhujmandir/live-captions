@@ -3,15 +3,15 @@ import { cva, type VariantProps } from "class-variance-authority";
 import { cn } from "@/lib/utils";
 
 const badgeVariants = cva(
-  "inline-flex items-center rounded px-1.5 py-0.5 text-xs font-medium font-mono uppercase tracking-wider",
+  "inline-flex items-center gap-1 rounded px-1.5 h-5 text-2xs font-medium whitespace-nowrap tabular",
   {
     variants: {
       variant: {
-        default: "bg-elevated text-fgMuted",
-        accent:  "bg-accent/20 text-accent",
-        success: "bg-success/20 text-success",
-        warn:    "bg-warn/20 text-warn",
-        danger:  "bg-danger/20 text-danger",
+        default: "bg-elevated text-fgMuted border border-line",
+        accent:  "bg-accent/14 text-accentInk",
+        success: "bg-success/12 text-success",
+        warn:    "bg-warn/14 text-warn",
+        danger:  "bg-danger/12 text-danger",
         outline: "border border-border text-fgMuted",
       },
     },

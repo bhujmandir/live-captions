@@ -56,30 +56,6 @@ export type AudioDevice = {
   worksAt16k?: boolean;
 };
 
-export type VodRange = { start_s: number; end_s: number };
-
-export type VodJob = {
-  id: string;
-  video_url: string;
-  video_id: string;
-  status: "queued" | "running" | "awaiting_ranges" | "done" | "failed" | "cancelled";
-  stage: string;
-  stage_label: string;
-  stage_pct: number | null;
-  stage_detail: string;
-  stage_elapsed_s: number;
-  created_at: string;
-  started_at: string;
-  finished_at: string;
-  error: string;
-  ranges: VodRange[];
-  cue_count: number;
-  rules_fired_count: number;
-  srt_url: string;
-  preview_url: string;
-  mp4_url: string;
-};
-
 export type TranscriptEntry = {
   ts: string;             // local ISO when received in browser
   text: string;
@@ -160,9 +136,6 @@ export type WsMsg =
   | { type: "feeds_list"; feeds: Feed[] }
   | { type: "rules_list"; rules: Rule[] }
   | { type: "session_saved"; jsonl?: string; srt?: string; jsonl_url?: string | null; srt_url?: string | null }
-  | { type: "vod_jobs_list"; jobs: VodJob[] }
-  | { type: "vod_job"; job: VodJob }
-  | { type: "vod_job_deleted"; id: string }
   | { type: "log_snapshot"; logs: LogRow[] }
   | { type: "log";          record: LogRow }
   ;

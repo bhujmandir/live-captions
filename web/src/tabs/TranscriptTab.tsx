@@ -2,12 +2,14 @@ import { useEffect, useMemo, useState } from "react";
 import { useStore } from "@/store";
 import { api } from "@/api";
 import { Button } from "@/components/ui/button";
-import { Badge } from "@/components/ui/badge";
+import { EmptyState, Notice, Skeleton } from "@/components/ui/misc";
+import { ConfirmDialog } from "@/components/ui/confirm";
+import { toast } from "@/components/ui/toast";
+import { copyText } from "@/desktop";
+import { Screen } from "@/screens/Screen";
 import type { SessionMeta, SessionDetail } from "@/types";
 import { timeAgo, durationStr, cn } from "@/lib/utils";
-import {
-  ScrollText, Copy, Trash2, Radio, Download, RefreshCw, Loader2, AlertCircle,
-} from "lucide-react";
+import { ScrollText, Copy, Trash2, Download, RefreshCw, AlertCircle } from "lucide-react";
 
 // Session-browsing transcript view.
 //
@@ -33,6 +35,8 @@ export function TranscriptTab() {
   const [pastDetail, setPastDetail] = useState<SessionDetail | null>(null);
   const [pastLoading, setPastLoading] = useState(false);
   const [pastErr, setPastErr] = useState<string>("");
+  const [deleting, setDeleting] = useState<SessionMeta | null>(null);
+  const [clearing, setClearing] = useState(false);
 
   // Refresh session list on mount, when running changes (so "Live"
   // pill toggles), and when new FINALs land (counts on disk update).
@@ -110,7 +114,8 @@ export function TranscriptTab() {
       const ts = new Date(e.ts).toLocaleTimeString("en-GB", { hour12: false });
       return `[${ts}] ${e.text}`;
     }).join("\n");
-    try { await navigator.clipboard.writeText(txt); } catch {}
+    if (await copyText(txt)) toast(`Copied ${rows.length} caption${rows.length === 1 ? "" : "s"}`);
+    else toast("This browser would not copy", "fault");
   };
 
   const refresh = () => api.listSessions().then((d) => setSessions(d.sessions || [])).catch(() => {});
@@ -118,161 +123,157 @@ export function TranscriptTab() {
   const selectedMeta = sessions.find((s) => s.id === selectedId);
 
   return (
-    <div className="h-full grid grid-cols-[18rem_1fr] min-h-0">
-      {/* ── Left: session list ───────────────────────────────────── */}
-      <aside className="border-r border-border bg-surface/40 flex flex-col min-h-0">
-        <header className="flex items-center justify-between px-3 py-2 border-b border-border">
-          <div className="flex items-center gap-2">
-            <ScrollText className="h-4 w-4 text-accent" />
-            <h2 className="text-xs font-semibold uppercase tracking-wider">Sessions</h2>
-            <Badge>{sessions.length + (liveActive ? 1 : 0)}</Badge>
-          </div>
-          <Button variant="ghost" size="icon" onClick={refresh} title="Refresh list">
-            <RefreshCw className="h-3.5 w-3.5" />
-          </Button>
-        </header>
-        <ul className="flex-1 overflow-y-auto divide-y divide-border">
-          {/* Live entry — always at top, only shown while a session is
-              actively recording. */}
-          {liveActive && (
-            <SessionRow
-              isLive
-              active={showLive}
-              onClick={() => setSelectedId("__live__")}
-              title="Live (recording now)"
-              meta={liveSessionPseudoMeta(liveTranscript.length)}
-            />
-          )}
-          {sessions.map((s) => (
-            <SessionRow
-              key={s.id}
-              meta={s}
-              active={selectedId === s.id}
-              onClick={() => setSelectedId(s.id)}
-              onDelete={async () => {
-                if (!confirm(`Delete session ${s.id}? Removes JSONL + SRT from disk.`)) return;
-                try {
-                  await api.deleteSession(s.id);
-                  refresh();
-                  if (selectedId === s.id) setSelectedId(liveActive ? "__live__" : null);
-                } catch (e: any) {
-                  alert("Delete failed: " + (e?.message || e));
-                }
-              }}
-            />
-          ))}
-          {sessions.length === 0 && !liveActive && (
-            <li className="p-4 text-xs text-fgMuted italic">
-              No sessions recorded yet. Start a capture and the session JSONL + SRT will appear here.
-            </li>
-          )}
-        </ul>
-      </aside>
-
-      {/* ── Right: selected session detail ───────────────────────── */}
-      <section className="flex flex-col min-h-0">
-        <header className="flex items-center justify-between border-b border-border bg-surface px-4 py-2.5">
-          <div className="flex items-center gap-3 min-w-0">
-            {showLive ? (
-              <>
-                <Radio className="h-4 w-4 text-accent animate-pulse" />
-                <h2 className="text-sm font-semibold">Live transcript</h2>
-                <Badge variant="success">recording</Badge>
-              </>
-            ) : selectedMeta ? (
-              <>
-                <ScrollText className="h-4 w-4 text-fgMuted" />
-                <h2 className="text-sm font-semibold truncate" title={selectedMeta.id}>
-                  {sessionLabel(selectedMeta)}
-                </h2>
-                <Badge>{selectedMeta.final_count} captions</Badge>
-                {selectedMeta.elapsed_s > 0 && (
-                  <span className="text-[10px] text-fgMuted font-mono">
-                    {durationStr(selectedMeta.elapsed_s)}
-                  </span>
-                )}
-              </>
-            ) : (
-              <h2 className="text-sm text-fgMuted">No session selected</h2>
-            )}
-          </div>
-          <div className="flex gap-2">
-            {!showLive && selectedMeta?.srt_url && (
-              <Button asChild variant="ghost" size="sm" title="Download .srt file">
-                <a href={selectedMeta.srt_url} download>
-                  <Download className="h-4 w-4" /> SRT
-                </a>
-              </Button>
-            )}
-            <Button variant="ghost" size="sm" onClick={copy} disabled={!rows.length}>
-              <Copy className="h-4 w-4" /> Copy
+    <Screen
+      title="Transcript"
+      description="Every caption as it was produced, with the words a rule changed. Past sessions are kept on this computer."
+      scroll={false}
+      maxWidth="max-w-[1180px]"
+    >
+      <div className="grid h-full min-h-0 grid-cols-[264px_minmax(0,1fr)] overflow-hidden rounded-xl border border-line bg-surface shadow-raise">
+        {/* ── Sessions ─────────────────────────────────────── */}
+        <aside className="flex min-h-0 flex-col border-r border-line bg-sunken/40">
+          <header className="flex h-11 items-center justify-between border-b border-line pl-4 pr-2">
+            <h2 className="text-sm font-semibold text-fg">
+              Sessions <span className="ml-1 font-normal text-fgSubtle tabular">{sessions.length + (liveActive ? 1 : 0)}</span>
+            </h2>
+            <Button variant="ghost" size="iconSm" onClick={refresh} aria-label="Refresh the list">
+              <RefreshCw className="h-3.5 w-3.5" />
             </Button>
-            {showLive && (
-              <Button
-                variant="ghost" size="sm"
-                onClick={() => {
-                  if (rows.length && !confirm("Clear the live transcript log?")) return;
-                  clearLive();
-                }}
-                disabled={!rows.length}
-              >
-                <Trash2 className="h-4 w-4" /> Clear
+          </header>
+          <ul className="flex-1 overflow-y-auto p-1.5">
+            {liveActive && (
+              <SessionRow
+                isLive
+                active={showLive}
+                onClick={() => setSelectedId("__live__")}
+                title="This session"
+                meta={liveSessionPseudoMeta(liveTranscript.length)}
+              />
+            )}
+            {sessions.map((s) => (
+              <SessionRow
+                key={s.id}
+                meta={s}
+                active={selectedId === s.id}
+                onClick={() => setSelectedId(s.id)}
+                onDelete={() => setDeleting(s)}
+              />
+            ))}
+            {sessions.length === 0 && !liveActive && (
+              <li className="px-3 py-6 text-xs leading-relaxed text-fgMuted">
+                No sessions yet. Each capture is recorded here, with subtitles to download when it came from a file.
+              </li>
+            )}
+          </ul>
+        </aside>
+
+        {/* ── Captions ─────────────────────────────────────── */}
+        <section className="flex min-h-0 flex-col">
+          <header className="flex h-11 shrink-0 items-center justify-between gap-3 border-b border-line px-4">
+            <div className="flex min-w-0 items-center gap-2.5">
+              {showLive ? (
+                <>
+                  {liveActive && <span aria-hidden className="h-2 w-2 rounded-full bg-rec rec-pulse" />}
+                  <h2 className="text-sm font-semibold text-fg">{liveActive ? "This session, capturing" : "This page's captions"}</h2>
+                </>
+              ) : selectedMeta ? (
+                <>
+                  <h2 className="truncate text-sm font-semibold text-fg" title={selectedMeta.id}>{sessionLabel(selectedMeta)}</h2>
+                  <span className="text-xs text-fgSubtle tabular">
+                    {selectedMeta.final_count} captions{selectedMeta.elapsed_s > 0 ? `, ${durationStr(selectedMeta.elapsed_s)}` : ""}
+                  </span>
+                </>
+              ) : (
+                <h2 className="text-sm text-fgMuted">No session selected</h2>
+              )}
+            </div>
+            <div className="flex gap-1">
+              {!showLive && selectedMeta?.srt_url && (
+                <Button asChild variant="ghost" size="xs">
+                  <a href={selectedMeta.srt_url} download><Download className="h-3.5 w-3.5" /> Subtitles (.srt)</a>
+                </Button>
+              )}
+              <Button variant="ghost" size="xs" onClick={copy} disabled={!rows.length}>
+                <Copy className="h-3.5 w-3.5" /> Copy
               </Button>
+              {showLive && (
+                <Button variant="ghost" size="xs" onClick={() => setClearing(true)} disabled={!rows.length}>
+                  <Trash2 className="h-3.5 w-3.5" /> Clear
+                </Button>
+              )}
+            </div>
+          </header>
+
+          <div className="flex-1 overflow-y-auto px-5 py-4">
+            {pastErr && <Notice tone="fault" icon={AlertCircle} className="mb-3">{pastErr}</Notice>}
+            {!showLive && pastLoading && (
+              <div className="grid gap-3 py-2">{[0, 1, 2, 3, 4].map((i) => <Skeleton key={i} className="h-5" />)}</div>
+            )}
+            {!pastLoading && rows.length === 0 && (
+              <EmptyState icon={ScrollText} title={showLive ? "No captions yet" : selectedMeta ? "Nothing was captioned in this session" : "Choose a session"} className="mt-6">
+                {showLive
+                  ? "Captions appear here as they are produced, newest first."
+                  : selectedMeta ? "The session was opened and closed without a caption." : "Pick a session from the list."}
+              </EmptyState>
+            )}
+            {rows.length > 0 && (
+              <ol className="grid gap-0.5">
+                {/* Newest first: the latest is never a scroll away. Copy keeps the spoken order. */}
+                {rows.slice().reverse().map((e, idx) => {
+                  const i = rows.length - 1 - idx;
+                  const ts = new Date(e.ts).toLocaleTimeString("en-GB", { hour12: false });
+                  const hasRules = e.rulesFired.length > 0 && e.raw && e.raw !== e.text;
+                  return (
+                    <li key={i} className="grid grid-cols-[64px_1fr] gap-4 rounded-md px-2 py-1.5 text-sm leading-relaxed hover:bg-elevated/50">
+                      <span className="pt-px text-2xs text-fgSubtle tabular">{ts}</span>
+                      <span className="text-fg">
+                        {e.text}
+                        {hasRules && (
+                          <span
+                            title={`Before the rules:\n${e.raw}\n\nRules applied:\n• ${e.rulesFired.join("\n• ")}`}
+                            className="ml-2 inline-flex h-5 cursor-help items-center rounded bg-warn/12 px-1.5 align-middle text-2xs text-warn"
+                          >
+                            {e.rulesFired.length} rule{e.rulesFired.length === 1 ? "" : "s"}
+                          </span>
+                        )}
+                      </span>
+                    </li>
+                  );
+                })}
+              </ol>
             )}
           </div>
-        </header>
+        </section>
+      </div>
 
-        <div className="overflow-y-auto p-4 flex-1">
-          {pastErr && (
-            <div className="max-w-3xl mx-auto mb-3 flex items-start gap-2 rounded border border-danger/40 bg-danger/10 p-2.5 text-sm text-danger">
-              <AlertCircle className="h-4 w-4 shrink-0 mt-0.5" /> <span>{pastErr}</span>
-            </div>
-          )}
-          {!showLive && pastLoading && (
-            <div className="text-center text-fgMuted py-12 flex items-center justify-center gap-2">
-              <Loader2 className="h-4 w-4 animate-spin" /> Loading session…
-            </div>
-          )}
-          {!pastLoading && rows.length === 0 && (
-            <div className="text-center text-fgMuted py-12">
-              {showLive
-                ? "No captions yet. Once a session is running, FINAL captions appear here in real time."
-                : selectedMeta
-                  ? "Session has no FINAL captions recorded."
-                  : "Pick a session from the list on the left."}
-            </div>
-          )}
-          {rows.length > 0 && (
-            <div className="max-w-3xl mx-auto space-y-1.5">
-              {/* Newest first — operator never has to scroll for the
-                  latest. Copy-to-clipboard still emits chronological
-                  order from `rows`, which we don't mutate. */}
-              {rows.slice().reverse().map((e, idx) => {
-                const i = rows.length - 1 - idx;
-                const ts = new Date(e.ts).toLocaleTimeString("en-GB", { hour12: false });
-                const hasRules = e.rulesFired.length > 0 && e.raw && e.raw !== e.text;
-                return (
-                  <div key={i} className="flex gap-3 text-sm leading-relaxed">
-                    <span className="font-mono text-[11px] text-fgMuted shrink-0 mt-0.5 w-16">{ts}</span>
-                    <span className="flex-1">
-                      {e.text}
-                      {hasRules && (
-                        <span
-                          title={`Pre-rules text:\n${e.raw}\n\nRules fired:\n• ${e.rulesFired.join("\n• ")}`}
-                          className="ml-2 inline-flex items-center px-1.5 rounded bg-warn/20 text-warn font-mono text-[10px] cursor-help align-middle border border-warn/30"
-                        >
-                          rules · {e.rulesFired.length}
-                        </span>
-                      )}
-                    </span>
-                  </div>
-                );
-              })}
-            </div>
-          )}
-        </div>
-      </section>
-    </div>
+      <ConfirmDialog
+        open={deleting !== null}
+        onOpenChange={(o) => !o && setDeleting(null)}
+        title="Delete this session?"
+        description={deleting ? `${sessionLabel(deleting)}. Its transcript and subtitle files are removed from this computer.` : undefined}
+        confirmLabel="Delete session"
+        onConfirm={async () => {
+          if (!deleting) return;
+          try {
+            await api.deleteSession(deleting.id);
+            refresh();
+            if (selectedId === deleting.id) setSelectedId(liveActive ? "__live__" : null);
+            toast("Session deleted");
+          } catch (e: any) {
+            toast(`Not deleted: ${e?.message || e}`, "fault");
+          }
+        }}
+      />
+      <ConfirmDialog
+        open={clearing}
+        onOpenChange={setClearing}
+        title="Clear this page's list?"
+        description="Only this page's view is cleared. The session's recording on disk is kept."
+        confirmLabel="Clear"
+        destructive={false}
+        onConfirm={() => clearLive()}
+      />
+    </Screen>
   );
 }
 
@@ -291,35 +292,35 @@ function SessionRow({
   return (
     <li>
       <div
+        role="button"
+        tabIndex={0}
+        aria-current={active ? "true" : undefined}
         onClick={onClick}
+        onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); onClick(); } }}
         className={cn(
-          "group flex items-start gap-2 p-2.5 cursor-pointer transition-colors",
-          active ? "bg-elevated" : "hover:bg-elevated/60",
+          "group flex cursor-pointer items-start gap-2 rounded-md px-2.5 py-2 transition-colors duration-fast",
+          "focus-visible:outline-none focus-visible:shadow-focus",
+          active ? "bg-elevated shadow-raise" : "hover:bg-elevated/60",
         )}
       >
-        <div className="mt-0.5 shrink-0">
-          {isLive
-            ? <Radio className="h-3.5 w-3.5 text-accent animate-pulse" />
-            : <ScrollText className="h-3.5 w-3.5 text-fgMuted" />}
-        </div>
-        <div className="flex-1 min-w-0">
-          <div className="text-xs font-medium text-fg truncate">
+        <div className="min-w-0 flex-1">
+          <div className="flex items-center gap-1.5 truncate text-sm font-medium text-fg">
+            {isLive && <span aria-hidden className="h-1.5 w-1.5 shrink-0 rounded-full bg-rec rec-pulse" />}
             {title || sessionLabel(meta)}
           </div>
-          <div className="flex items-center gap-1.5 text-[10px] text-fgMuted mt-0.5 font-mono">
-            <span>{meta.final_count} caps</span>
-            {meta.source_lang && (
-              <span>· {shortLang(meta.source_lang)}→{shortLang(meta.target_lang)}</span>
-            )}
-            {meta.elapsed_s > 0 && <span>· {durationStr(meta.elapsed_s)}</span>}
-            {!isLive && meta.started_at && <span>· {timeAgo(meta.started_at)}</span>}
+          <div className="mt-0.5 truncate text-2xs text-fgSubtle tabular">
+            {meta.final_count} captions
+            {meta.source_lang && <>, {shortLang(meta.source_lang)} to {shortLang(meta.target_lang)}</>}
+            {meta.elapsed_s > 0 && <>, {durationStr(meta.elapsed_s)}</>}
+            {!isLive && meta.started_at && <>, {timeAgo(meta.started_at)}</>}
           </div>
         </div>
         {onDelete && (
           <button
+            type="button"
             onClick={(e) => { e.stopPropagation(); onDelete(); }}
-            className="opacity-0 group-hover:opacity-100 transition-opacity text-fgMuted hover:text-danger p-1 -m-1"
-            title="Delete session JSONL + SRT"
+            className="rounded p-1 text-fgSubtle opacity-0 transition-opacity hover:text-danger focus-visible:opacity-100 group-hover:opacity-100"
+            aria-label="Delete this session"
           >
             <Trash2 className="h-3.5 w-3.5" />
           </button>

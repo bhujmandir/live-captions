@@ -1,8 +1,8 @@
 import { create, type StateCreator } from "zustand";
-import type { Feed, Rule, VodJob, TranscriptEntry, AppConfig, LogRow, LinkState, LinkReason, Connection } from "./types";
+import type { Feed, Rule, TranscriptEntry, AppConfig, LogRow, LinkState, LinkReason, Connection } from "./types";
 import { loadSettings, saveSettings, type Settings, inferLayoutPreset, PRESETS, DEFAULTS } from "./settings";
 import { api } from "./api";
-import { params } from "./env";
+import { params, readStored } from "./env";
 import { splitIntoLines, estimateCharsPerLine } from "./fit";
 
 // Single Zustand store — small enough that the whole app reads from it
@@ -152,10 +152,8 @@ type State = {
   // Registries (mirror server state)
   feeds: Feed[];
   rules: Rule[];
-  vodJobs: VodJob[];
   // UI
-  tab: "live" | "outputs" | "rules" | "reprocess" | "transcript";
-  settingsOpen: boolean;
+  tab: "live" | "appearance" | "transcript" | "outputs" | "rules" | "preferences";
   debugOpen: boolean;
   // Layout + Sarvam + audio settings. Persisted to localStorage; URL
   // params (overlay mode) override on load.
@@ -204,11 +202,7 @@ type State = {
   setLineSplitter: (split: ((text: string) => string[]) | null) => void;
   setFeeds: (f: Feed[]) => void;
   setRules: (r: Rule[]) => void;
-  setVodJobs: (j: VodJob[]) => void;
-  upsertVodJob: (j: VodJob) => void;
-  removeVodJob: (id: string) => void;
   clearTranscript: () => void;
-  setSettingsOpen: (o: boolean) => void;
   setDebugOpen:    (o: boolean) => void;
   updateSettings: (patch: Partial<Settings>) => void;
   applyLayoutPreset: (name: "small" | "medium" | "large") => void;
@@ -434,9 +428,7 @@ export const captionStore: StateCreator<State> = (set, get) => ({
   transcript: [],
   feeds: [],
   rules: [],
-  vodJobs: [],
   tab: "live",
-  settingsOpen: false,
   debugOpen: false,
   settings: _initialSettings,
   activeRect: null,
@@ -448,7 +440,7 @@ export const captionStore: StateCreator<State> = (set, get) => ({
     // First-ever load (nothing in localStorage) seeds the lang pair from
     // server defaults. After that the operator's persisted pair wins so
     // we don't trample their choice on every refresh.
-    const hasStored = !!localStorage.getItem("captions-settings");
+    const hasStored = readStored("captions-settings") !== null;
     set((st) => {
       let settings = hasStored
         ? st.settings
@@ -704,16 +696,7 @@ export const captionStore: StateCreator<State> = (set, get) => ({
   },
   setFeeds: (f) => set({ feeds: f }),
   setRules: (r) => set({ rules: r }),
-  setVodJobs: (j) => set({ vodJobs: j }),
-  upsertVodJob: (j) => set((st) => {
-    const next = st.vodJobs.filter((x) => x.id !== j.id);
-    next.unshift(j);
-    next.sort((a, b) => (b.created_at || "").localeCompare(a.created_at || ""));
-    return { vodJobs: next };
-  }),
-  removeVodJob: (id) => set((st) => ({ vodJobs: st.vodJobs.filter((j) => j.id !== id) })),
   clearTranscript: () => set({ transcript: [] }),
-  setSettingsOpen: (o) => set({ settingsOpen: o }),
   setDebugOpen:    (o) => set({ debugOpen: o }),
   updateSettings: (patch) => set((st) => {
     const merged = { ...st.settings, ...patch };

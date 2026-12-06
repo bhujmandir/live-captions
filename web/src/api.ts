@@ -1,5 +1,5 @@
 import type {
-  Feed, Rule, VodJob, VodRange, AudioDevice, WsMsg, SessionMeta, SessionDetail, AppConfig,
+  Feed, Rule, AudioDevice, WsMsg, SessionMeta, SessionDetail, AppConfig,
   ProfileEntry, ProfileDeleteResult, OverlayStatus,
 } from "./types";
 import { useStore } from "./store";
@@ -98,15 +98,6 @@ export function handleWsMessage(
         st.setLastSession(srtUrl, jsonlUrl);
       }
       break;
-    case "vod_jobs_list":
-      st.setVodJobs(msg.jobs || []);
-      break;
-    case "vod_job":
-      st.upsertVodJob(msg.job);
-      break;
-    case "vod_job_deleted":
-      st.removeVodJob(msg.id);
-      break;
     case "log_snapshot":
       st.setLogSnapshot(msg.logs || []);
       break;
@@ -188,16 +179,6 @@ export const api = {
   listRules:     () => jget<{ rules: Rule[] }>("/api/rules"),
   saveRule:      (body: Partial<Rule>) => jpost("/api/rules", body),
   deleteRule:    (id: string) => jdelete(`/api/rules/${encodeURIComponent(id)}`),
-
-  // VOD jobs
-  listVodJobs:   () => jget<{ jobs: VodJob[] }>("/api/vod-jobs"),
-  createVodJob:  (video_url: string) => jpost<{ ok: boolean; job: VodJob }>("/api/vod-jobs", { video_url }),
-  cancelVodJob:    (id: string) => jpost(`/api/vod-jobs/${encodeURIComponent(id)}/cancel`),
-  // Resume an awaiting_ranges job with operator-picked sections.
-  // Empty array = transcribe the full video.
-  transcribeVodJob:(id: string, ranges: VodRange[]) =>
-                    jpost(`/api/vod-jobs/${encodeURIComponent(id)}/transcribe`, { ranges }),
-  deleteVodJob:    (id: string) => jdelete(`/api/vod-jobs/${encodeURIComponent(id)}`),
 
   // Test render — server broadcasts a synthetic FINAL so every connected
   // tab (operator + overlay) renders the same text.

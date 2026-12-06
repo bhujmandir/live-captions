@@ -4,6 +4,8 @@ import { useStore } from "@/store";
 import { cn } from "@/lib/utils";
 import { deskNotice } from "@/link-health";
 import { useSocketState } from "@/use-socket-state";
+import { StatusMark } from "@/components/ui/misc";
+import type { Tone } from "@/status";
 
 // What the person running the desk sees about the health of the pipeline.
 //
@@ -28,7 +30,7 @@ type Status = "down" | "reconnecting" | "silent" | "listening";
 // silence. Shorter than this and the chip flickers on the gaps between words.
 const SILENCE_HOLD_MS = 2000;
 
-function useStatus(): Status {
+export function useStatus(): Status {
   const link    = useStore((s) => s.link);
   const socket  = useSocketState();
   const peak    = useStore((s) => s.audioPeak);
@@ -60,52 +62,60 @@ function useStatus(): Status {
   return quiet ? "silent" : "listening";
 }
 
-const CHIP: Record<Status, { label: string; title: string; className: string; dot: string }> = {
+const CHIP: Record<Status, { label: string; title: string; tone: Tone }> = {
   down: {
     label: "No connection",
     title: "The speech service cannot be reached — captions have stopped and the overlay is blank",
-    className: "border-danger/50 bg-danger/15 text-danger",
-    dot: "bg-danger rec-pulse",
+    tone: "fault",
   },
   reconnecting: {
     label: "Reconnecting",
     title: "The connection closed and is being reopened — normal after a language flip or a long pause",
-    className: "border-warn/40 bg-warn/10 text-warn",
-    dot: "bg-warn rec-pulse",
+    tone: "warn",
   },
   silent: {
     label: "Silent",
     title: "Connected and listening — nobody is speaking",
-    className: "border-border bg-elevated/60 text-fgMuted",
-    dot: "bg-muted",
+    tone: "idle",
   },
   listening: {
-    label: "Listening",
+    label: "Hearing speech",
     title: "Connected, and audio is coming through",
-    className: "border-success/40 bg-success/10 text-success",
-    dot: "bg-success",
+    tone: "ok",
   },
 };
 
-export function LinkChip() {
+const CHIP_CLASS: Record<Tone, string> = {
+  fault: "border-danger/40 bg-danger/10 text-danger",
+  warn:  "border-warn/35 bg-warn/10 text-warn",
+  idle:  "border-line bg-elevated text-fgMuted",
+  ok:    "border-success/30 bg-success/10 text-success",
+};
+
+export function LinkChip({ className }: { className?: string }) {
   const status = useStatus();
   const chip   = CHIP[status];
 
   return (
     <span
       className={cn(
-        "inline-flex items-center gap-2 rounded-full border px-3 py-1.5",
-        "text-[10px] font-mono uppercase tracking-[0.16em] transition-colors",
-        chip.className,
+        "inline-flex h-7 items-center gap-2 rounded-full border px-3 text-xs font-medium transition-colors duration-base",
+        CHIP_CLASS[chip.tone],
+        className,
       )}
       title={chip.title}
     >
-      <span className={cn("h-1.5 w-1.5 rounded-full", chip.dot)} />
+      <StatusMark tone={chip.tone} pulse={chip.tone === "fault" || chip.tone === "warn"} />
       {chip.label}
     </span>
   );
 }
 
+/**
+ * The desk banner. Only when the link is down or reopening, and then
+ * unmissable — a fault should not have to be looked for. In the page flow,
+ * above the preview, so it pushes the layout rather than covering a control.
+ */
 export function LinkBanner() {
   const status  = useStatus();
   const link    = useStore((s) => s.link);
@@ -118,27 +128,25 @@ export function LinkBanner() {
 
   return (
     <div
-      role="status"
+      role={fault ? "alert" : "status"}
       className={cn(
-        "absolute inset-x-0 top-0 z-20 flex items-center gap-3 px-5 py-3",
-        "border-b backdrop-blur-sm",
-        fault ? "border-danger/50 bg-danger/20" : "border-warn/40 bg-warn/15",
+        "flex items-start gap-3 rounded-lg border px-4 py-3 animate-fade-in",
+        fault ? "border-danger/45 bg-danger/12" : "border-warn/35 bg-warn/10",
       )}
     >
-      <AlertTriangle className={cn("h-5 w-5 shrink-0", fault ? "text-danger" : "text-warn")} />
-      <div className="min-w-0">
-        <div className={cn(
-          "text-sm font-semibold uppercase tracking-[0.14em]",
-          fault ? "text-danger" : "text-warn",
-        )}>
-          {fault ? "No connection — captions have stopped" : "Reconnecting"}
+      <AlertTriangle className={cn("mt-0.5 h-[18px] w-[18px] shrink-0", fault ? "text-danger" : "text-warn")} aria-hidden />
+      <div className="min-w-0 grid gap-0.5">
+        <div className={cn("text-sm font-semibold", fault ? "text-danger" : "text-warn")}>
+          {fault
+            ? (serverGone ? "No connection to the captions server" : "No connection to the speech service — captions have stopped")
+            : "Reconnecting to the speech service"}
         </div>
-        <div className="text-xs text-fgMuted">
+        <div className="text-sm text-fgMuted">
           {serverGone
             ? "This page cannot reach the captions server. It has stopped, or it was "
-              + "never started — check the server window, or run start-captions.bat."
+              + "never started. On the desktop app it restarts itself; otherwise start the service on the captions machine."
             : fault
-              ? `The screen has been cleared so the hall is not left reading an old line. Retrying — attempt ${link.attempt + 1}.`
+              ? `The overlay has been cleared so the hall is not left reading an old line. Retrying, attempt ${link.attempt + 1}.`
               : "The connection closed and is being reopened. Normal after a language flip or a long pause."}
         </div>
       </div>
