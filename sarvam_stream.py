@@ -32,6 +32,10 @@ from dotenv import load_dotenv
 # still arrive before the tool exits rather than being cut off.
 FINAL_GRACE_SEC = 8.0
 load_dotenv()
+# A key saved with `live-captions config set SARVAM_API_KEY -` (or in the
+# desktop app) works here too; the environment and .env still win.
+import app_config  # noqa: E402
+app_config.apply_to_environ()
 
 
 async def stream_from_file(path: str, max_seconds: float | None, chunk_ms: int = 500):

@@ -6,11 +6,30 @@ network, no `SARVAM_API_KEY` and no audio device.
 
 from __future__ import annotations
 
+import atexit
+import os
+import shutil
+import tempfile
 import time as real_time
 
-import pytest
+# Before live_captions is imported, because importing it reads the config
+# store (app_config.apply_to_environ). Set in os.environ, not monkeypatch, so
+# the tests that import the module in a child process inherit it too.
+#
+# A data dir of its own: from a checkout the default is the checkout itself,
+# where a developer may have saved settings with `live-captions config set`,
+# and those must not change what this suite describes, nor may the suite
+# write over them. And the "fail" keychain, so nothing here can read or write
+# the developer's real OS keychain or raise a keychain prompt. The tests that
+# are about the keychain install a fake one of their own.
+_TEST_DATA_DIR = tempfile.mkdtemp(prefix="live-captions-test-data-")
+os.environ["LIVE_CAPTIONS_DATA_DIR"] = _TEST_DATA_DIR
+os.environ["PYTHON_KEYRING_BACKEND"] = "keyring.backends.fail.Keyring"
+atexit.register(shutil.rmtree, _TEST_DATA_DIR, True)
 
-import live_captions
+import pytest  # noqa: E402
+
+import live_captions  # noqa: E402
 
 from .fakes import FakeBroadcaster, VirtualClock
 
@@ -118,3 +137,75 @@ def state() -> dict:
     therefore no HTTP — is involved.
     """
     return {"source": "gu-IN", "target": "en-IN"}
+
+
+# ── The config store (app_config) ────────────────────────────────────────────
+
+@pytest.fixture
+def config_home(tmp_path, monkeypatch):
+    """A fresh, empty config store in `tmp_path`, with no setting in the
+    environment and none of app_config's per-process memory left over.
+
+    Whatever the code under test writes into os.environ (apply_to_environ does
+    exactly that) is put back afterwards, so one test's saved key cannot leak
+    into the next.
+    """
+    import app_config
+
+    saved_env = dict(os.environ)
+    monkeypatch.setenv(app_config.DATA_DIR_ENV, str(tmp_path))
+    monkeypatch.setattr(app_config, "_data_dir_override", None)
+    for s in app_config.SETTINGS:
+        monkeypatch.delenv(s.key, raising=False)
+    for name, value in [("_APPLIED", {}), ("_BOOT", {}), ("_SECRETS_CHANGED", set()),
+                        ("_FILES_IMPORTED", False), ("_UNREADABLE", set()),
+                        ("_keyring_cache", None)]:
+        monkeypatch.setattr(app_config, name, value)
+    yield tmp_path
+    os.environ.clear()
+    os.environ.update(saved_env)
+
+
+class MemoryKeyring:
+    """A keychain that keeps everything in a dict. Built lazily so importing
+    conftest does not import keyring."""
+
+    @staticmethod
+    def make():
+        import keyring.backend
+        import keyring.errors
+
+        class _Memory(keyring.backend.KeyringBackend):
+            priority = 1
+
+            def __init__(self):
+                super().__init__()
+                self.items: dict = {}
+
+            def get_password(self, service, username):
+                return self.items.get((service, username))
+
+            def set_password(self, service, username, password):
+                self.items[(service, username)] = password
+
+            def delete_password(self, service, username):
+                if (service, username) not in self.items:
+                    raise keyring.errors.PasswordDeleteError(username)
+                del self.items[(service, username)]
+
+        return _Memory()
+
+
+@pytest.fixture
+def memory_keyring(monkeypatch):
+    """A working keychain, in memory, for the tests that are about one."""
+    import keyring
+
+    import app_config
+
+    kr = MemoryKeyring.make()
+    old = keyring.get_keyring()
+    keyring.set_keyring(kr)
+    monkeypatch.setattr(app_config, "_keyring_cache", None)
+    yield kr
+    keyring.set_keyring(old)

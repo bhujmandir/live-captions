@@ -21,12 +21,14 @@ on a Mac (or Linux host), streams it to Sarvam AI for speech-to-text
 - caption sidecar clients (e.g. Raspberry Pi displays) that auto-discover
   the server over mDNS
 
-Also includes a **VOD reprocessing** pipeline (`tools/reprocess_vod.py`
-+ Reprocess tab in the operator UI) that re-captions past YouTube
-broadcasts using GCP Speech-to-Text v2 + Cloud Translation v3.
+From 1.0 it ships as an installable desktop application (Windows, macOS,
+Linux) that runs this same engine as a sidecar, and as a CLI-only build for a
+machine with no screen; [`desktop-architecture.md`](desktop-architecture.md)
+is the contract between the parts. The VOD reprocessing tool was removed in
+1.0.
 
 The tool is event/org-neutral — branding (name, accent colour) and
-default language direction are driven by `.env`.
+default language direction are settings (see [Configuration](#configuration)).
 
 ## Architecture
 
@@ -44,7 +46,8 @@ aiohttp app (port 8765)
         ├── /                → React operator UI (SPA built from web/, served from web/dist)
         ├── /?overlay=1      → transparent caption overlay (same SPA, chrome stripped)
         ├── /api/config      → branding + defaults + lang matrix (fetched once on boot)
-        ├── /api/*           → JSON REST: devices, start, stop, direction, rules, outputs, vod
+        ├── /api/*           → JSON REST: devices, start, stop, direction, rules, outputs,
+        │                      settings, app info (the desktop app's API)
         ├── /ws              → broadcast bus: captions + status + connection
         │                      state + log records
         └── (mDNS)           → advertises `_captions._tcp.local.` for sidecar auto-discovery
@@ -54,7 +57,7 @@ aiohttp app (port 8765)
 
 1. **Single monolithic `live_captions.py`.** All server logic — Sarvam
    plumbing, audio capture, mDNS, YouTube CC fan-out, ProPresenter
-   integration, and VOD pipeline glue — lives in one file. Don't try
+   integration, and the settings API — lives in one file. Don't try
    to split it without a strong reason; the cohesion is intentional
    (one process, one state, shared in-memory broadcasts).
 
@@ -541,7 +544,7 @@ no rung is allowed to return nothing.
 | Env var | Default | What it does |
 |---|---|---|
 | `CAPTION_TRANSLATOR` | `gemini` | `gemini` or `sarvam`; **validated at read** — anything else logs an ERROR and falls back to `gemini`. **Choosing gemini forces the two-hop pipeline**, because an external translator needs the source text — so the Gujarati is recorded too. |
-| `GEMINI_API_KEY` | — | Read from `.env`. **Never** committed, whatever the repository's visibility. |
+| `GEMINI_API_KEY` | — | From the system keychain (saved in the app or with `live-captions config set`), or `.env`. **Never** committed, whatever the repository's visibility. |
 | `GEMINI_MODEL` | `gemini-3.1-flash-lite` | Measured live. `gemini-2.5-flash` **404s** — "no longer available to new users". |
 | `GEMINI_MAX_OUTPUT_TOKENS` | `256` | Stops a runaway answer holding the caption bar. |
 | `GEMINI_TIMEOUT_SEC` | `5.0` | Hard cap; past it, Mayura answers instead. 2.5s was a guess and cut healthy calls. |
@@ -624,7 +627,7 @@ same trade made knowingly, and it holds only while the repo is private. If
 this fork is ever made public again, ignore the file again first.
 
 **Unchanged, and not softened by any of it: no keys in tracked files.** The
-Sarvam and Gemini keys live in `.env` on the deployment machine only. Private
+Sarvam and Gemini keys live in the deployment machine's keychain (or its `.env`) only. Private
 is not a reason to relax that.
 
 A deployment copies the example, fills it in, or points `CAPTION_GLOSSARY`
@@ -865,6 +868,23 @@ tasks (`register-startup-task.ps1`; the install steps, settings and log are in `
   its own. The gate sends `BrowserNavigate` to `overlay_url`, then again after 30 s, then once
   a minute. A reload would keep a wrong stored URL. A surface that is reporting is never
   touched, so an old URL that loads is not corrected here: the preset has to be saved right.
+- **Navigate changes the live page, not the preset.** `BrowserNavigate` changes only what the
+  input shows now. After a vMix restart the input loads the preset's URL again (port 8765, ADR
+  0002), and the gate navigates again only if no overlay surface reports. The start line of the
+  gate's log names the URL it will navigate to.
+- **`--captions-port N`, when the server is not on 8765.**
+  - The desktop app moves the server to the next free port when something else holds 8765, and
+    starts the gate with `--captions-port`.
+  - `with_captions_port()` moves `captions_server` and `overlay_url` to N only when they are the
+    default server (`127.0.0.1` or `localhost` on 8765, port written out). It changes the port
+    alone, with the host as written and the query byte for byte.
+  - A hall's own host or port is left alone with a WARNING. The move itself is logged as a
+    WARNING, with both URLs.
+  - Without the flag, the gate would talk to whatever holds 8765 and could navigate the hall's
+    input to it.
+  - When the port changes back, the shell restarts the gate. The restarted gate finds no
+    surface reporting to the engine it now talks to, and navigates vMix back once the grace has
+    passed, but only while overlay 2 is ON.
 - **Settings in a file.** Everything a hall might change (input title, overlay number, device,
   language direction, speech settings, graces, URLs) is in `overlay-gate.json`, with the
   defaults in the `Settings` dataclass. A missing or partial file means defaults, and the log
@@ -919,40 +939,94 @@ existing vocabulary changes.
   surface and adds a sentence to `profile_warnings` for every live surface on a missing
   profile. A failure to read profiles at all is the same `found: false`, never a 500.
 
+## Configuration
+
+Every setting the engine reads is described once, in `app_config.SETTINGS`: its group,
+label, plain-English help, type, default, range or choices, whether it is a secret, whether it
+is an expert knob, and whether it applies at the next Start or only after a restart. The
+desktop app's Preferences and `live-captions config` are both generated from that list.
+
+**Precedence, highest first: the process environment, then the config store, then the
+default.** The config store is `config.json` in the data folder, with secrets in the system
+keychain (`keyring`, service `live-captions`), or in `secrets.json` (0600) only when no
+keychain backend passes a write-read-delete probe. A developer's `.env` counts as environment,
+because `load_dotenv()` has already put it there; an EMPTY environment value counts as unset,
+so the template's bare `SARVAM_API_KEY=` cannot hide a key saved in the app.
+
+**The mechanism is one call.** `app_config.apply_to_environ()` runs at the top of
+`live_captions.py`, before any module constant is read, and writes each saved value the
+environment does not override into `os.environ`. The ~50 constants still read `os.environ`
+exactly as before. Only saved values are written, never defaults, so a default in
+`SETTINGS` cannot change what the engine does; `tests/test_app_config.py` imports the engine
+in a clean process and checks every default, every engine-enforced bound and the full
+save-then-read round trip against the constants it actually reads, and greps
+`live_captions.py` so a new `os.environ.get` without a matching setting fails the suite.
+
+- **What applies when.** Nearly everything is read once, at import, so a change needs an
+  engine restart; `/api/settings` and `/api/app` say `restart_pending`. `SARVAM_API_KEY` is
+  read at every Start, so a saved one applies to the next capture.
+- **What is refused.** A value the engine would ignore or fall back from (the keep-alive
+  interval past 30 s, a typo in an enum, a reconnect floor under 0.5 s) is refused at save,
+  with nothing written, rather than saved and silently not used. So is saving a key the
+  environment already sets.
+- **Writes only from this machine.** `PUT /api/settings`, the key test, import, onboarding
+  and `/api/shutdown` answer 403 unless the peer is loopback AND the Host header names
+  loopback (the second check stops DNS rebinding), unless `ALLOW_REMOTE_ADMIN=on`. Bodies
+  must be `application/json`, which a cross-site form cannot send without a preflight.
+- **Secrets never leave.** No read returns a secret's value (`is_set` only), no log line
+  carries one, and `config set` refuses one on the command line: `config set KEY -` reads
+  it from stdin.
+
 ## File layout
 
 ```
-live_captions.py      Main app (web server + Sarvam streaming + Mayura translate + flip handler + VOD glue)
+live_captions.py      Main app: web server, Sarvam streaming, the ladder, assembly, fan-out, settings API, CLI
+app_config.py         Every setting (SETTINGS), the config store, keychain, data/log/resource folders, import
+version.py            VERSION (rewritten by scripts/bump-version.mjs) and the build's commit
 sarvam_stream.py      Standalone terminal test (no web UI; bypasses Mayura)
 tools/
-  reprocess_vod.py    CLI for VOD reprocessing
-  vod_pipeline.py     Shared pipeline used by CLI + Reprocess tab
+  replay_audio.py     Stream a recording through the real pipeline (the instrument of record)
+  benchmark_translators.py, run_benchmark.py   Terminology scoring against the published translation
+  vmix/overlay_gate.py  Follows vMix's overlay 2 button; navigates a blank overlay back
 web/                  React 18 + Vite + Tailwind + shadcn
   src/                Source
   dist/               Built bundle (gitignored)
-.env.template         Starter env file
+desktop/              Electron shell (see desktop-architecture.md)
+.env.template         Starter env file for a source checkout; env vars override saved settings
 pyproject.toml        Python deps (uv-managed)
 uv.lock               Pinned lockfile
 deploy.sh             macOS installer (Homebrew, portaudio, uv, .env)
 deploy.ps1            Windows installer + start; see WINDOWS.md
 start-captions.bat    Windows double-click start (no typing) - manual fallback
 register-startup-task.ps1  One-time: register the two Windows logon tasks, the server and the overlay gate (both headless, both restart on failure)
-tools/vmix/overlay_gate.py  Follows vMix's overlay 2 button; navigates a blank overlay back
 overlay-gate.example.json   Tracked: every gate setting and its default
-overlay-gate.json     The hall's own gate settings (gitignored)
 profiles.builtin.json Tracked: the built-in caption profiles (hall, fullscreen)
-data/profiles/        Saved caption profiles, one JSON file each (gitignored)
-logs/                 Server log and overlay-gate.log, each rotated at midnight, 14 days kept (gitignored)
+rules.starter.json    Starter word rules: the bad-word mask. Tracked; copied to rules.json on first run
+glossary.json         Tracked: the shipped glossary; seeded into the data folder on first run
 WINDOWS.md            Windows sequence, vMix setup, boot behaviour, the dry run, and what is still unverified
 DESK-CHECKLIST.md     One page for the desk: what to open, what healthy looks like, what to do if blank
 CHANGELOG.md          What each update changed, and what is still not fixed
-rules.starter.json    Starter word rules: the bad-word mask. Tracked; copied to rules.json on first run
+samples/              Test audio (gitignored)
+```
+
+**The data folder** holds everything the engine writes. From a source checkout with no
+override it is the checkout itself, so an existing install keeps its files where they are;
+installed, it is the per-OS folder (`%LOCALAPPDATA%\Live Captions`, `~/Library/Application
+Support/Live Captions`, `~/.local/share/Live Captions`). `--data-dir` or
+`LIVE_CAPTIONS_DATA_DIR` moves it, and its logs with it.
+
+```
+config.json           Saved settings (not secrets); atomic writes (gitignored)
+secrets.json          Keys, mode 0600, ONLY where no system keychain works (gitignored)
 rules.json            The hall's live word rules (managed via Rules tab; gitignored)
 outputs.json          YouTube CC feed list (gitignored)
-vod-jobs.json         VOD reprocess job history (gitignored)
-samples/              Test audio (gitignored)
-results/              Per-session JSONL/SRT output + VOD output dirs (gitignored)
-uploads/              User-uploaded audio for VOD reprocessing (gitignored)
+overlay-gate.json     The hall's own gate settings (gitignored)
+glossary.json         The glossary in use (in a checkout, the tracked one)
+profiles/             Saved caption profiles; `data/profiles/` in a checkout (gitignored)
+results/              Per-session JSONL/SRT output (gitignored)
+uploads/              Audio uploaded on the Live tab to caption from a file (gitignored)
+logs/                 Server log and overlay-gate.log, rotated at midnight, 14 days kept
+                      (installed: the per-OS log folder instead; gitignored)
 ```
 
 ## Common dev tasks
@@ -983,8 +1057,14 @@ pnpm build        # produces web/dist/ — restart the Python server to pick it 
 cd web
 pnpm dev          # Vite at :5173, proxies /api + /ws to :8765
 
-# VOD reprocess (needs `uv sync --extra vod` first, plus GCP setup)
-uv run python -m tools.reprocess_vod --video <YT-URL>
+# Settings, without the desktop app (same as `live-captions config ...` installed)
+uv run python live_captions.py config list
+uv run python live_captions.py config set CAPTION_SENTENCE_QUIET_SEC 3
+uv run python live_captions.py config set GEMINI_API_KEY -     # key from stdin
+uv run python live_captions.py doctor                          # exit 1 on a failure
+
+# What the desktop app runs (one JSON ready line on stdout once listening)
+uv run python live_captions.py serve --supervised --data-dir /tmp/lc-scratch --port 8791
 
 # Standalone Sarvam terminal test (good for sanity-checking a mic)
 uv run python sarvam_stream.py
@@ -1118,8 +1198,8 @@ connects, rather than triggering it from `on_frame`.
 - **Edit `live_captions.py` in place.** Resist the urge to split it. Many
   internal concerns (Sarvam streaming, audio, web, registries, mDNS) are
   intentionally co-located so they share one event loop and broadcast bus.
-- **State files are gitignored.** `outputs.json`, `vod-jobs.json`,
-  `rules.json`, `overlay-gate.json`, `.env`, `.gcp-adc.json`, `logs/`,
+- **State files are gitignored.** `outputs.json`, `config.json`, `secrets.json`,
+  `rules.json`, `overlay-gate.json`, `.env`, `logs/`,
   `results/`, `uploads/`, `samples/` are per-deployment. The tracked
   `rules.starter.json` holds the bad-word rule and seeds a fresh deployment's
   `rules.json` on first run; edits from the Rules tab go to `rules.json` only,
@@ -1179,8 +1259,8 @@ connects, rather than triggering it from `on_frame`.
   latency, segmentation too coarse. Don't reattempt without Custom
   Speech retraining.
 - **Google `latest_long` for live streaming** — similar latency issues.
-  Note that GCP Speech-to-Text v2 `chirp_2` is fine for *offline* VOD
-  reprocessing — that's a different code path (`tools/vod_pipeline.py`).
+  (GCP Speech-to-Text v2 `chirp_2` was fine *offline*, for the VOD
+  reprocessing tool removed in 1.0. Offline is not the problem here.)
 - **Containerising audio capture on Docker Desktop for Mac** — Docker
   Desktop's Linux VM has no CoreAudio access. Native Linux hosts work
   via `/dev/snd` pass-through, but the project no longer ships a
@@ -1247,10 +1327,9 @@ connects, rather than triggering it from `on_frame`.
 | Symptom | Look at |
 |---|---|
 | No captions appearing | Open the Debug panel from the operator UI; check Sarvam connection status |
-| Nothing at all, for a long time | `logs/live-captions.log` — it outlives whatever started the server. If it is missing, check `%LOCALAPPDATA%\live-captions\logs` and `%TEMP%\live-captions-logs` before concluding anything: `configure_logging()` falls back in that order and the server prints the path it chose on its first line. Nothing in any of the three means the server never ran — check `Get-ScheduledTask -TaskName LiveCaptions` |
+| Nothing at all, for a long time | `logs/live-captions.log` (installed: the per-OS log folder; `live-captions doctor` prints it, and `GET /api/app` returns `log_path`) — it outlives whatever started the server. If it is missing, check `%LOCALAPPDATA%\live-captions\logs` and `%TEMP%\live-captions-logs` before concluding anything: `configure_logging()` falls back in that order and the server prints the path it chose on its first line. Nothing in any of the three means the server never ran — check `Get-ScheduledTask -TaskName LiveCaptions` |
 | Hall screen blank, cause unknown | If the overlay shows `CAPTIONS OFFLINE` the page is up and the server is gone; if it shows nothing, the page itself never loaded |
 | Audio meter SILENT | macOS mic permission; mic device picker; `uv run python sarvam_stream.py` to bypass the web layer |
 | `/` shows "UI not built yet" | `web/dist/` is missing — `cd web && pnpm build` |
 | YouTube CC feed not firing | Outputs tab → feed enabled? stream key correct? advance reasonable (10–25 s)? |
 | Sidecar Pi not connecting | Check mDNS service `_captions._tcp.local.` is advertised; firewall on port 8765 + 5353/udp |
-| VOD STT hangs | GCP STT v2 chirp_2 op runs server-side; don't ⌃C, rerun with `--skip-stt` later |

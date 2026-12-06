@@ -11,6 +11,10 @@ Usage:
     uv run python live_captions.py              # starts server, open browser
     uv run python live_captions.py --port 9000  # different port
     uv run python live_captions.py --propresenter  # also push to PP messages overlay
+    uv run python live_captions.py config list  # settings, and where each comes from
+    uv run python live_captions.py --help       # every subcommand
+
+Installed, the same program is `live-captions` (docs/desktop-architecture.md).
 """
 
 import argparse
@@ -25,6 +29,7 @@ import logging.handlers
 import os
 import re
 import signal
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -33,7 +38,14 @@ import aiohttp
 from aiohttp import web
 from dotenv import load_dotenv
 
-load_dotenv()
+import app_config
+from version import VERSION, commit as build_commit
+
+# A source checkout's `.env` still works, and never overrides a real
+# environment variable. An installed build has no checkout to find one in;
+# it is configured through the app or `live-captions config`.
+if not app_config.is_frozen():
+    load_dotenv()
 
 LOG_FORMAT      = "%(asctime)s %(levelname)s %(message)s"
 LOG_FILENAME    = "live-captions.log"
@@ -42,6 +54,14 @@ LOG_DIR_ENV     = "LIVE_CAPTIONS_LOG_DIR"
 
 logging.basicConfig(level=logging.INFO, format=LOG_FORMAT)
 log = logging.getLogger("captions")
+
+# Saved settings go into os.environ HERE, before any module constant below is
+# read; that is the whole mechanism (app_config.py). `--data-dir` moves the
+# store, so it has to be known now, before argparse runs. Only when this file
+# is the program: a test or a tool importing it must not have its argv read.
+if __name__ == "__main__":
+    app_config.set_data_dir(app_config.data_dir_from_argv(sys.argv[1:]))
+app_config.apply_to_environ()
 
 # The file handler, once `configure_logging` has placed one. Module-level so a
 # second call replaces it instead of stacking a duplicate — every line landing
@@ -66,9 +86,10 @@ def _log_dir_candidates(log_dir: "str | None") -> "list[Path]":
     if env:
         return [Path(env)]
 
-    # Next to the code, because whoever is diagnosing already has the
-    # checkout open. `logs/` is gitignored.
-    out = [Path(__file__).resolve().parent / "logs"]
+    # From a checkout, `logs/` next to the code, because whoever is
+    # diagnosing already has it open (gitignored). Installed, the per-OS log
+    # folder. An overridden data dir keeps its logs inside it.
+    out = [app_config.log_dir()]
     local = os.environ.get("LOCALAPPDATA")
     if local:
         out.append(Path(local) / "live-captions" / "logs")
@@ -1130,6 +1151,29 @@ class Broadcaster:
             if err is not None:
                 self._clients.discard(ws)
 
+    async def close_all(self, timeout: float = 1.0) -> int:
+        """Close every open socket with 1001 Going Away; returns how many.
+
+        Without this a stop waits on every open tab, and vMix's overlay holds
+        one all day: aiohttp's cleanup waits up to its shutdown timeout for
+        handlers still inside `async for _ in ws`, so Quit, an update install or
+        `stop-captions` hung for up to a minute or ended in a kill. A surface
+        told "going away" reconnects to the next server by itself.
+        """
+        clients = list(self._clients)
+        self._clients.clear()
+
+        async def _close(ws):
+            try:
+                await asyncio.wait_for(
+                    ws.close(code=aiohttp.WSCloseCode.GOING_AWAY,
+                             message=b"server shutting down"),
+                    timeout=timeout)
+            except Exception:
+                pass
+        await asyncio.gather(*(_close(ws) for ws in clients))
+        return len(clients)
+
 
 # ── YouTube live captions (POST captions to a URL) ────────────────────────────
 #
@@ -2148,317 +2192,6 @@ class SessionRecorder:
                 f.write(text + "\n\n")
         log.info(f"SessionRecorder: wrote {len(cues)} SRT cues to {srt_path}")
         return srt_path
-
-
-# ── VOD reprocess job registry ───────────────────────────────────────────────
-#
-# Wraps `tools.vod_pipeline.VodPipeline` in a job queue so the operator UI
-# can fire-and-forget reprocess requests and watch progress over WS.
-#
-# One worker task drains jobs serially — GCP STT is the only meaningful
-# bottleneck and runs server-side, so adding parallelism here wouldn't
-# help and would just complicate cancellation / disk I/O.
-#
-# Job state persists to `captions/vod-jobs.json` (gitignored) so a server
-# restart can show a job-history list even though in-flight jobs don't
-# survive (they'd need to be re-submitted).
-
-@dataclass
-class VodJob:
-    id:          str
-    video_url:   str
-    video_id:    str
-    status:      str   = "queued"      # queued | running | awaiting_ranges | done | failed | cancelled
-    stage:       str   = "queued"      # see tools.vod_pipeline.Stage
-    stage_label: str   = "Queued"
-    stage_pct:   float | None = None   # 0..1 within current stage
-    stage_detail: str  = ""
-    stage_elapsed_s: float = 0.0
-    created_at:  str   = ""
-    started_at:  str   = ""
-    finished_at: str   = ""
-    error:       str   = ""
-    # Operator-selected transcription ranges (list of {start_s, end_s}).
-    # Empty / unset = transcribe full video.
-    ranges:      list  = field(default_factory=list)
-    # Populated as we go — even before completion, so the UI's range
-    # editor can show the MP4 in the video player.
-    mp4_url:     str   = ""
-    # Populated on completion
-    cue_count:   int   = 0
-    rules_fired_count: int = 0
-    srt_url:     str   = ""            # /results/vod-<id>/vod-<id>-en.srt
-    preview_url: str   = ""            # /results/vod-<id>/vod-<id>-preview.html
-
-    def to_wire(self) -> dict:
-        # Identity 1:1 — every field is wire-safe. Caller can json.dumps().
-        return {k: v for k, v in self.__dict__.items()}
-
-
-class VodJobRegistry:
-    """Owns the list of VOD reprocess jobs. One worker task; serial
-    execution. Persists to vod-jobs.json. Broadcasts state on every
-    transition via the existing Broadcaster.
-    """
-
-    def __init__(self, broadcaster: "Broadcaster", path: Path,
-                  results_dir: Path, rules_path: Path):
-        self.broadcaster = broadcaster
-        self.path        = path
-        self.results_dir = results_dir
-        self.rules_path  = rules_path
-        self.jobs: dict[str, VodJob] = {}
-        self._queue: asyncio.Queue[str] = asyncio.Queue()
-        self._worker_task: asyncio.Task | None = None
-        self._current_id: str | None = None
-        self._current_pipeline_task: asyncio.Task | None = None
-        # Live pipeline instance for the currently-running job — exposed
-        # so the resume-with-ranges HTTP handler can deliver operator
-        # input to the paused pipeline.
-        self._current_pipeline: "object | None" = None
-
-    # ── Persistence ───────────────────────────────────────────────────
-    def _serialise_to_disk(self) -> dict:
-        # Only persist jobs that have reached a terminal state — in-flight
-        # jobs can't resume across restart so saving them just confuses
-        # the next session's UI.
-        return {
-            "version": 1,
-            "jobs": [
-                j.to_wire() for j in self.jobs.values()
-                if j.status in ("done", "failed", "cancelled")
-            ],
-        }
-
-    def save(self) -> None:
-        try:
-            self.path.write_text(json.dumps(self._serialise_to_disk(), indent=2,
-                                            ensure_ascii=False))
-        except Exception as e:
-            log.warning(f"VodJobRegistry.save: {e!r}")
-
-    async def load(self) -> None:
-        if not self.path.exists():
-            log.info(f"VodJobRegistry: no {self.path.name} — starting empty")
-            return
-        try:
-            data = json.loads(self.path.read_text())
-            for entry in data.get("jobs", []):
-                j = VodJob(**{k: v for k, v in entry.items() if k in VodJob.__dataclass_fields__})
-                self.jobs[j.id] = j
-            log.info(f"VodJobRegistry: loaded {len(self.jobs)} historical job(s)")
-        except Exception as e:
-            log.error(f"VodJobRegistry.load: {e!r} — starting empty")
-
-    # ── CRUD ──────────────────────────────────────────────────────────
-    async def create(self, video_url: str) -> VodJob:
-        """Parse the URL, enqueue, return the new job. Raises ValueError
-        on a malformed URL."""
-        from tools.vod_pipeline import parse_video_id
-        video_id = parse_video_id(video_url)
-        jid = _uuid.uuid4().hex[:8]
-        # mp4_url is deterministic from video_id; pre-fill so the UI's
-        # video player has something to point at the moment the MP4
-        # finishes downloading (browser handles 404 → reload gracefully
-        # once the file lands).
-        job = VodJob(
-            id          = jid,
-            video_url   = video_url,
-            video_id    = video_id,
-            created_at  = _iso_utc_now(),
-            mp4_url     = f"/results/vod-{video_id}/vod-{video_id}.mp4",
-        )
-        self.jobs[jid] = job
-        await self._queue.put(jid)
-        log.info(f"VodJobRegistry: queued job {jid} for video {video_id}")
-        await self._broadcast(job)
-        return job
-
-    async def resume_with_ranges(self, jid: str, ranges: list[tuple[float, float]]) -> bool:
-        """Operator-driven resume — delivers ranges to the paused pipeline.
-        Empty list = transcribe full video. Returns False if the job isn't
-        currently awaiting ranges (e.g. wrong id, already running,
-        already done)."""
-        job = self.jobs.get(jid)
-        if not job:
-            return False
-        if job.status != "awaiting_ranges":
-            return False
-        if self._current_id != jid or self._current_pipeline is None:
-            return False
-        # Persist on the job so the UI can show the selection later.
-        job.ranges = [{"start_s": s, "end_s": e} for s, e in ranges]
-        self._current_pipeline.resume_with_ranges(ranges)
-        self.save()
-        await self._broadcast(job)
-        return True
-
-    async def cancel(self, jid: str) -> bool:
-        """Cancel a queued or running job. Queued = just mark cancelled.
-        Running = cancel the pipeline task (sync GCP calls inside an
-        executor can't be hard-cancelled; the job state flips to
-        cancelled and the executor thread finishes in the background)."""
-        job = self.jobs.get(jid)
-        if not job:
-            return False
-        if job.status not in ("queued", "running"):
-            return False
-        if self._current_id == jid and self._current_pipeline_task:
-            self._current_pipeline_task.cancel()
-        job.status      = "cancelled"
-        job.stage       = "cancelled"
-        job.stage_label = "Cancelled by operator"
-        job.finished_at = _iso_utc_now()
-        self.save()
-        await self._broadcast(job)
-        return True
-
-    async def delete(self, jid: str) -> bool:
-        """Remove from the in-memory + on-disk job list. Does NOT delete
-        files on disk (operator can do that manually if they want to
-        reclaim space)."""
-        job = self.jobs.get(jid)
-        if not job:
-            return False
-        if job.status == "running":
-            # Don't allow deleting a running job — would leave the worker
-            # holding a reference to a dropped job.
-            return False
-        del self.jobs[jid]
-        self.save()
-        try:
-            await self.broadcaster.send({"type": "vod_job_deleted", "id": jid})
-        except Exception:
-            pass
-        return True
-
-    # ── Views ─────────────────────────────────────────────────────────
-    def list_for_wire(self) -> list[dict]:
-        # Newest first so the UI's history list shows recent runs on top.
-        return [j.to_wire() for j in sorted(
-            self.jobs.values(), key=lambda j: j.created_at, reverse=True
-        )]
-
-    async def _broadcast(self, job: VodJob) -> None:
-        try:
-            await self.broadcaster.send({"type": "vod_job", "job": job.to_wire()})
-        except Exception:
-            pass
-
-    # ── Worker ────────────────────────────────────────────────────────
-    def start_worker(self) -> None:
-        if self._worker_task and not self._worker_task.done():
-            return
-        self._worker_task = asyncio.create_task(self._worker_loop(), name="vod-worker")
-
-    async def _worker_loop(self) -> None:
-        from tools.vod_pipeline import VodPipeline, check_prereqs, detect_project
-        log.info("VOD worker loop started")
-        while True:
-            try:
-                jid = await self._queue.get()
-            except asyncio.CancelledError:
-                log.info("VOD worker loop cancelled")
-                return
-            job = self.jobs.get(jid)
-            if not job or job.status == "cancelled":
-                continue
-            self._current_id = jid
-            try:
-                # Prereqs are re-checked per job so an in-flight tool
-                # update / creds rotation doesn't silently miss.
-                check_prereqs()
-                project = detect_project()
-                bucket  = os.environ.get("GCS_BUCKET", "").strip()
-                if not bucket:
-                    raise RuntimeError(
-                        "GCS_BUCKET env var unset — set it in .env "
-                        "(e.g. GCS_BUCKET=<your-gcs-bucket>) and restart"
-                    )
-                if not project:
-                    raise RuntimeError("Could not detect GCP project (set GCP_PROJECT or run `gcloud config set project <id>`)")
-
-                job.status      = "running"
-                job.started_at  = _iso_utc_now()
-                await self._broadcast(job)
-
-                async def _on_progress(ev):
-                    job.stage           = ev.stage.value
-                    job.stage_label     = ev.detail or job.stage
-                    job.stage_pct       = ev.pct
-                    job.stage_detail    = ev.detail
-                    job.stage_elapsed_s = ev.elapsed_s
-                    # The awaiting-ranges stage flips the job-level
-                    # status so the React Reprocess tab knows to render
-                    # the range editor instead of the progress stepper.
-                    # Once ranges are delivered (via resume_with_ranges)
-                    # the pipeline emits another AWAITING_RANGES event
-                    # with pct=1.0; that flips status back to running.
-                    if ev.stage.value == "awaiting_ranges" and (ev.pct is None or ev.pct < 1.0):
-                        job.status = "awaiting_ranges"
-                    elif job.status == "awaiting_ranges":
-                        job.status = "running"
-                    await self._broadcast(job)
-
-                pipeline = VodPipeline(
-                    video_id    = job.video_id,
-                    bucket      = bucket,
-                    project     = project,
-                    results_dir = self.results_dir,
-                    rules_path  = self.rules_path,
-                    on_progress = _on_progress,
-                )
-                self._current_pipeline = pipeline
-                self._current_pipeline_task = asyncio.create_task(
-                    pipeline.run(), name=f"vod-{job.id}",
-                )
-                result = await self._current_pipeline_task
-
-                # Success — populate result fields + flip status
-                job.status            = "done"
-                job.stage             = "done"
-                job.stage_label       = "Done"
-                job.stage_pct         = 1.0
-                job.finished_at       = _iso_utc_now()
-                job.cue_count         = result.cue_count
-                job.rules_fired_count = result.rules_fired_count
-                # /results/... is the URL prefix mounted in main().
-                rel = f"/results/{result.out_dir.name}"
-                job.mp4_url      = f"{rel}/{result.mp4_path.name}"
-                job.srt_url      = f"{rel}/{result.srt_path.name}"
-                job.preview_url  = f"{rel}/{result.html_path.name}"
-                log.info(f"VOD job {job.id} done: {result.cue_count} cues, "
-                         f"{result.rules_fired_count} with rules fired")
-
-            except asyncio.CancelledError:
-                # Operator cancellation: status already flipped by cancel()
-                log.info(f"VOD job {job.id} cancelled")
-                if job.status != "cancelled":
-                    job.status      = "cancelled"
-                    job.stage       = "cancelled"
-                    job.stage_label = "Cancelled"
-                    job.finished_at = _iso_utc_now()
-            except Exception as e:
-                log.error(f"VOD job {job.id} failed: {e!r}", exc_info=True)
-                job.status      = "failed"
-                job.stage       = "failed"
-                job.stage_label = "Failed"
-                job.error       = str(e)
-                job.finished_at = _iso_utc_now()
-            finally:
-                self._current_id            = None
-                self._current_pipeline_task = None
-                self._current_pipeline      = None
-                self.save()
-                await self._broadcast(job)
-
-    async def shutdown(self) -> None:
-        if self._worker_task and not self._worker_task.done():
-            self._worker_task.cancel()
-            try:
-                await self._worker_task
-            except (asyncio.CancelledError, Exception):
-                pass
 
 
 # ── Sarvam streaming loop ─────────────────────────────────────────────────────
@@ -4005,7 +3738,10 @@ def speech_service_label() -> str:
 # The domain brief and the glossary are the two things Mayura cannot take.
 # Both live in a file the mandir can edit without touching code, because the
 # people who know that vocabulary are not the people who deploy this.
-GLOSSARY_PATH = os.environ.get("CAPTION_GLOSSARY", "glossary.json")
+# A relative path is read from the data dir, never the current directory: a
+# logon task and a desktop launch do not set one.
+GLOSSARY_PATH = str(app_config.resolve_data_path(
+    os.environ.get("CAPTION_GLOSSARY", "").strip() or "glossary.json"))
 
 
 def load_glossary(path: str = "") -> tuple[str, dict]:
@@ -5553,7 +5289,7 @@ async def handle_ws(request: web.Request):
         pass
     # Snapshot the current YouTube CC feeds so a fresh tab paints the
     # Outputs list without having to trigger a write first. Mirrors the
-    # rules + vod_jobs snapshots below.
+    # rules snapshot below.
     feed_reg: FeedRegistry | None = request.app.get("feed_registry")
     if feed_reg is not None:
         try:
@@ -5571,16 +5307,6 @@ async def handle_ws(request: web.Request):
             await ws.send_str(json.dumps({
                 "type":  "rules_list",
                 "rules": rules_reg.list_for_wire(),
-            }))
-        except Exception:
-            pass
-    # VOD jobs snapshot — same rationale, paints the Reprocess tab.
-    vod_jobs_reg: VodJobRegistry | None = request.app.get("vod_jobs")
-    if vod_jobs_reg is not None:
-        try:
-            await ws.send_str(json.dumps({
-                "type": "vod_jobs_list",
-                "jobs": vod_jobs_reg.list_for_wire(),
             }))
         except Exception:
             pass
@@ -5765,81 +5491,6 @@ async def handle_rules_delete(request: web.Request):
     return web.json_response({"ok": True, "deleted": rid})
 
 
-# ── VOD jobs REST endpoints ──────────────────────────────────────────────────
-
-async def handle_vod_jobs_list(request: web.Request):
-    """GET /api/vod-jobs → {jobs: [...]}. Newest first."""
-    reg: VodJobRegistry = request.app["vod_jobs"]
-    return web.json_response({"jobs": reg.list_for_wire()})
-
-
-async def handle_vod_jobs_create(request: web.Request):
-    """POST /api/vod-jobs {video_url: "..."} → enqueue, returns the new job.
-    Bad URL → 400 with the parse error."""
-    reg: VodJobRegistry = request.app["vod_jobs"]
-    try:
-        body = await request.json()
-    except Exception:
-        return web.Response(status=400, text="bad JSON")
-    url = (body.get("video_url") or "").strip()
-    if not url:
-        return web.Response(status=400, text="video_url required")
-    try:
-        job = await reg.create(url)
-    except ValueError as e:
-        return web.Response(status=400, text=str(e))
-    return web.json_response({"ok": True, "job": job.to_wire()})
-
-
-async def handle_vod_jobs_cancel(request: web.Request):
-    """POST /api/vod-jobs/<id>/cancel — flips status to cancelled. If the
-    job is currently running, the pipeline task gets cancelled too."""
-    reg: VodJobRegistry = request.app["vod_jobs"]
-    jid = request.match_info["jid"]
-    ok = await reg.cancel(jid)
-    if not ok:
-        return web.Response(status=404, text="no such job (or not cancellable)")
-    return web.json_response({"ok": True, "id": jid})
-
-
-async def handle_vod_jobs_transcribe(request: web.Request):
-    """POST /api/vod-jobs/<id>/transcribe {ranges: [{start_s, end_s}, ...]}
-    Resumes a paused (awaiting_ranges) job with operator-picked ranges.
-    Empty list = transcribe the full video.
-    """
-    reg: VodJobRegistry = request.app["vod_jobs"]
-    jid = request.match_info["jid"]
-    try:
-        body = await request.json()
-    except Exception:
-        body = {}
-    raw_ranges = body.get("ranges") or []
-    norm: list[tuple[float, float]] = []
-    for r in raw_ranges:
-        try:
-            s = float(r["start_s"])
-            e = float(r["end_s"])
-        except (KeyError, TypeError, ValueError):
-            continue
-        if e > s:
-            norm.append((s, e))
-    ok = await reg.resume_with_ranges(jid, norm)
-    if not ok:
-        return web.Response(status=404, text="no such job (or not awaiting ranges)")
-    return web.json_response({"ok": True, "id": jid, "ranges": norm})
-
-
-async def handle_vod_jobs_delete(request: web.Request):
-    """DELETE /api/vod-jobs/<id> — remove from history. Doesn't delete the
-    files on disk."""
-    reg: VodJobRegistry = request.app["vod_jobs"]
-    jid = request.match_info["jid"]
-    ok = await reg.delete(jid)
-    if not ok:
-        return web.Response(status=404, text="no such job (or running)")
-    return web.json_response({"ok": True, "deleted": jid})
-
-
 # ── Past-sessions browser ────────────────────────────────────────────────────
 #
 # captions/results/ holds one JSONL + one SRT per Start→Stop session
@@ -5861,7 +5512,7 @@ def _scan_sessions(results_dir: Path, active_path: Path | None) -> list[dict]:
         return []
     out: list[dict] = []
     for jsonl in sorted(results_dir.glob("*.jsonl"), reverse=True):
-        # Defensively skip VOD-reprocess words caches that live alongside.
+        # Skip word-timing caches (`*-words.jsonl`) an older install may have left here.
         if "-words" in jsonl.stem:
             continue
         try:
@@ -6455,8 +6106,8 @@ def _describe_profile_warnings(surfaces: list[dict]) -> list[str]:
 # it at first paint without a second request (see `_spa_index_response`).
 # It takes effect on the next page load only — there is no live push.
 
-PROFILES_BUILTIN_PATH = Path(__file__).parent / "profiles.builtin.json"
-PROFILES_DIR          = Path(__file__).parent / "data" / "profiles"
+PROFILES_BUILTIN_PATH = app_config.resources_dir() / "profiles.builtin.json"
+PROFILES_DIR          = app_config.profiles_dir()
 
 PROFILE_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
 
@@ -6864,21 +6515,19 @@ async def handle_shutdown(request: web.Request) -> web.Response:
 
     This is the documented way out now that a stray Ctrl+C is refused. It ends
     the process through the same clean path as a normal exit, so the mDNS
-    advert is withdrawn, the VOD worker drains and the log records a clean
+    advert is withdrawn, the YouTube feeds drain and the log records a clean
     stop rather than a hole.
 
     **Localhost only.** Every other route here is unauthenticated because this
     is a control-room LAN tool, and `/api/stop` already ends captions from
     anywhere on that network. Ending the whole server is a bigger hammer than
-    that, and it exists for a script running on the machine itself, so it is
-    not offered to the network at all.
+    that, and it exists for a script running on the machine itself (and the
+    desktop app's *Quit and stop captions*), so it is not offered to the
+    network unless ALLOW_REMOTE_ADMIN is on. Same guard as the settings writes.
     """
-    peer = (request.remote or "")
-    if peer not in ("127.0.0.1", "::1"):
-        log.warning(f"/api/shutdown refused for {peer!r} - localhost only.")
-        return web.json_response(
-            {"ok": False, "error": "shutdown is localhost-only"}, status=403
-        )
+    refused = _admin_write_refusal(request)
+    if refused is not None:
+        return refused
 
     # ⚠️ A localhost check ALONE is not a control, and reviewing this caught it.
     # The operator's own browser is 127.0.0.1. Any web page open on that machine
@@ -6911,6 +6560,320 @@ async def handle_shutdown(request: web.Request) -> web.Response:
     # then report a failure for a shutdown that worked perfectly.
     asyncio.get_running_loop().call_later(0.25, ev.set)
     return web.json_response({"ok": True, "stopping": True})
+
+
+# ── Settings and app info: the desktop app's API ─────────────────────────────
+#
+# docs/desktop-architecture.md is the contract. Reads are open to the LAN like
+# every other route, and never carry a secret's value. Writes are refused unless
+# they come from this machine, because they change what the hall sees at the
+# next restart and nothing here has a password.
+
+_LOOPBACK_ADDRS = {"127.0.0.1", "::1"}
+_LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
+
+
+def _remote_admin_allowed() -> bool:
+    return os.environ.get("ALLOW_REMOTE_ADMIN", "").strip().lower() in {"1", "on", "true", "yes"}
+
+
+def _host_name(host: str) -> str:
+    """`127.0.0.1:8765` → `127.0.0.1`, `[::1]:8765` → `::1`."""
+    host = (host or "").strip().lower()
+    if host.startswith("["):
+        return host[1:host.find("]")] if "]" in host else host[1:]
+    return host.split(":", 1)[0]
+
+
+def _admin_write_refusal(request: web.Request) -> "web.Response | None":
+    """None when this request may change settings or stop the server, else the
+    403 to send.
+
+    Two checks. The peer must be loopback. And the Host header must name
+    loopback too, because a web page on a domain that re-resolves to 127.0.0.1
+    (DNS rebinding) passes the first check from the operator's own browser.
+    The desktop window loads http://127.0.0.1:<port>/, so it passes both.
+    """
+    if _remote_admin_allowed():
+        return None
+    peer = request.remote or ""
+    if peer.startswith("::ffff:"):
+        peer = peer[7:]
+    if peer not in _LOOPBACK_ADDRS:
+        log.warning(f"{request.method} {request.path} refused for {peer!r} - "
+                    f"only from this machine (ALLOW_REMOTE_ADMIN is off)")
+        return web.json_response(
+            {"ok": False,
+             "error": "This can only be done on the machine running the captions."},
+            status=403)
+    if _host_name(request.host) not in _LOOPBACK_HOSTS:
+        log.warning(f"{request.method} {request.path} refused: Host {request.host!r} "
+                    f"is not this machine's own name")
+        return web.json_response(
+            {"ok": False,
+             "error": "Open the operator page at http://127.0.0.1 to do this."},
+            status=403)
+    return None
+
+
+async def _json_object(request: web.Request) -> "tuple[dict | None, web.Response | None]":
+    """The request's JSON object body, or the error response to send.
+
+    The content type is required, not just parsed: a cross-site <form> can post
+    text/plain that happens to be JSON, but cannot send application/json
+    without a CORS preflight this server never answers.
+    """
+    if request.content_type != "application/json":
+        return None, web.json_response(
+            {"ok": False, "error": "Send JSON with Content-Type: application/json."},
+            status=415)
+    try:
+        body = await request.json()
+    except Exception:
+        return None, web.json_response({"ok": False, "error": "The body is not valid JSON."},
+                                       status=400)
+    if not isinstance(body, dict):
+        return None, web.json_response({"ok": False, "error": "The body must be a JSON object."},
+                                       status=400)
+    return body, None
+
+
+def _capturing(app: web.Application) -> bool:
+    task = app["state"].get("caption_task")
+    return bool(task and not task.done())
+
+
+def glossary_status(path: "str | None" = None) -> dict:
+    """What the translator will be briefed with at the next Start, for the
+    operator to see before it matters: the glossary is the quality margin."""
+    p = Path(path or GLOSSARY_PATH)
+    out = {"path": str(p), "loaded": False, "terms": 0, "has_brief": False, "error": None}
+    if not p.is_file():
+        out["error"] = f"No glossary file at {p}. The translator would run unbriefed."
+        return out
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError) as e:
+        out["error"] = f"Could not read {p.name}: {type(e).__name__}."
+        return out
+    except ValueError as e:
+        out["error"] = f"{p.name} is not valid JSON ({e}). The translator would run unbriefed."
+        return out
+    if not isinstance(data, dict):
+        out["error"] = f"{p.name} is not a JSON object. The translator would run unbriefed."
+        return out
+    terms = data.get("terms") or {}
+    out["loaded"] = True
+    out["terms"] = len(terms) if isinstance(terms, dict) else 0
+    out["has_brief"] = bool(str(data.get("brief") or "").strip()
+                            or str(data.get("reference") or "").strip())
+    if not isinstance(terms, dict):
+        out["error"] = f"'terms' in {p.name} is not an object, so no terms are used."
+    elif not terms:
+        out["error"] = f"{p.name} has no terms."
+    return out
+
+
+def app_info(app: web.Application) -> dict:
+    """GET /api/app. `name` lets the desktop shell tell one of our engines from
+    something else that happens to hold the port."""
+    resolved = app_config.resolve()
+    log_path = app.get("log_path")
+    return {
+        "name":            "live-captions",
+        "version":         VERSION,
+        "commit":          build_commit(),
+        "mode":            app.get("mode", "cli"),
+        "pid":             os.getpid(),
+        "data_dir":        str(app_config.data_dir()),
+        "log_path":        str(log_path) if log_path else None,
+        "config_path":     str(app_config.config_path()),
+        "first_run":       app_config.first_run(resolved),
+        "capturing":       _capturing(app),
+        "restart_pending": app_config.restart_pending(),
+        "keyring_backend": app_config.secrets_backend_label(),
+        "port":            app.get("port"),
+        "glossary":        glossary_status(),
+    }
+
+
+async def handle_app_info(request: web.Request):
+    return web.json_response(app_info(request.app))
+
+
+async def handle_settings_get(request: web.Request):
+    return web.json_response(app_config.public_view())
+
+
+async def handle_settings_put(request: web.Request):
+    """PUT /api/settings {"values": {KEY: value | null}}. All or nothing."""
+    refused = _admin_write_refusal(request)
+    if refused is not None:
+        return refused
+    body, err = await _json_object(request)
+    if err is not None:
+        return err
+    values = body.get("values")
+    if not isinstance(values, dict):
+        return web.json_response({"errors": {"values": "must be an object of setting: value"}},
+                                 status=400)
+    try:
+        result = await asyncio.to_thread(app_config.update, values)
+    except app_config.SettingsError as e:
+        # Keys and messages only. A message never repeats the value it refused.
+        log.warning(f"Settings not saved: {', '.join(sorted(e.errors))} refused")
+        return web.json_response({"errors": e.errors}, status=400)
+    except app_config.StoreError as e:
+        log.error(f"Settings not saved: {e}")
+        return web.json_response({"ok": False, "error": str(e)}, status=500)
+    if result["changed"]:
+        log.info(f"Settings saved: {', '.join(result['changed'])}"
+                 + (" - restart the engine to apply" if result["restart_required"] else ""))
+    return web.json_response(app_config.public_view())
+
+
+_SERVICE_TEST_TIMEOUT_SEC = 8.0
+_GEMINI_MODELS_URL = "https://generativelanguage.googleapis.com/v1beta/models"
+# Sarvam has no "who am I" endpoint. Listing this account's pronunciation
+# dictionaries is a GET that needs the key, reads no audio or text and bills
+# nothing, which makes it the cheapest authenticated call in the SDK. Every
+# other authenticated GET there needs a job id that does not exist yet.
+_SARVAM_PROBE_URL = "https://api.sarvam.ai/text-to-speech/pronunciation-dictionary"
+
+
+def _scrub(text: str, key: str) -> str:
+    return text.replace(key, "***") if key else text
+
+
+async def _error_detail(resp: "aiohttp.ClientResponse", key: str) -> str:
+    try:
+        data = await resp.json(content_type=None)
+        err = data.get("error") if isinstance(data, dict) else None
+        msg = (err.get("message") if isinstance(err, dict) else err) or data.get("message", "")
+    except Exception:
+        msg = ""
+    msg = _scrub(str(msg or ""), key).strip()
+    return f"HTTP {resp.status}" + (f": {msg[:200]}" if msg else "")
+
+
+async def probe_service_key(service: str, key: str) -> dict:
+    """One cheap authenticated request. {"ok", "message", "latency_ms"}.
+
+    The key goes in a header, never a URL, so no proxy or access log keeps it,
+    and it is scrubbed from any message the service sends back.
+    """
+    if service == "gemini":
+        name, url, headers = "Gemini", f"{_GEMINI_MODELS_URL}?pageSize=1", {"x-goog-api-key": key}
+    else:
+        name, url, headers = "Sarvam", _SARVAM_PROBE_URL, {"api-subscription-key": key}
+    t0 = time.monotonic()
+    timeout = aiohttp.ClientTimeout(total=_SERVICE_TEST_TIMEOUT_SEC)
+    try:
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.get(url, headers=headers) as resp:
+                ms = int((time.monotonic() - t0) * 1000)
+                if 200 <= resp.status < 300:
+                    return {"ok": True, "message": f"{name} accepted the key.", "latency_ms": ms}
+                detail = await _error_detail(resp, key)
+                if resp.status in (400, 401, 403):
+                    msg = f"{name} refused the key ({detail}). Check it was copied whole."
+                elif resp.status == 429:
+                    msg = (f"{name} is rate-limiting this key ({detail}). It may be valid "
+                           f"but out of quota; captions would fail the same way.")
+                else:
+                    msg = f"{name} answered, but not with a yes ({detail}). Try again shortly."
+                return {"ok": False, "message": msg, "latency_ms": ms}
+    except asyncio.TimeoutError:
+        return {"ok": False, "latency_ms": int((time.monotonic() - t0) * 1000),
+                "message": f"No answer from {name} within {_SERVICE_TEST_TIMEOUT_SEC:g} s. "
+                           f"Check this machine's internet connection."}
+    except aiohttp.ClientError as e:
+        return {"ok": False, "latency_ms": int((time.monotonic() - t0) * 1000),
+                "message": f"Could not reach {name} ({type(e).__name__}). "
+                           f"Check this machine's internet connection."}
+
+
+async def handle_settings_test(request: web.Request):
+    """POST /api/settings/test {"service": "sarvam"|"gemini", "key"?}."""
+    refused = _admin_write_refusal(request)
+    if refused is not None:
+        return refused
+    body, err = await _json_object(request)
+    if err is not None:
+        return err
+    service = str(body.get("service") or "").strip().lower()
+    if service not in ("sarvam", "gemini"):
+        return web.json_response({"ok": False, "message": "service must be sarvam or gemini",
+                                  "latency_ms": 0}, status=400)
+    key = body.get("key")
+    if key is not None and not isinstance(key, str):
+        return web.json_response({"ok": False, "message": "key must be text",
+                                  "latency_ms": 0}, status=400)
+    key = (key or "").strip()
+    if not key:
+        key = (app_config.secret_value(f"{service.upper()}_API_KEY") or "").strip()
+    if not key:
+        return web.json_response({"ok": False, "latency_ms": 0,
+                                  "message": f"No {service.capitalize()} key is saved yet."})
+    result = await probe_service_key(service, key)
+    log.info(f"Key test: {service} - {'ok' if result['ok'] else 'failed'} "
+             f"({result['latency_ms']} ms)")
+    return web.json_response(result)
+
+
+async def handle_settings_import(request: web.Request):
+    """POST /api/settings/import {"path": folder or .env}."""
+    refused = _admin_write_refusal(request)
+    if refused is not None:
+        return refused
+    body, err = await _json_object(request)
+    if err is not None:
+        return err
+    path = body.get("path")
+    if not isinstance(path, str) or not path.strip():
+        return web.json_response({"ok": False, "error": "path is required"}, status=400)
+    try:
+        result = await asyncio.to_thread(app_config.import_from, path.strip())
+    except app_config.SettingsError as e:
+        return web.json_response({"errors": e.errors}, status=400)
+    except app_config.StoreError as e:
+        return web.json_response({"ok": False, "error": str(e)}, status=400)
+    log.info(f"Imported from another install: {len(result['imported'])} setting(s) "
+             f"({', '.join(result['imported']) or 'none'}), {len(result['copied'])} file(s), "
+             f"{len(result['skipped'])} skipped")
+    return web.json_response({**result, "restart_pending": app_config.restart_pending()})
+
+
+async def handle_onboarding_complete(request: web.Request):
+    refused = _admin_write_refusal(request)
+    if refused is not None:
+        return refused
+    try:
+        await asyncio.to_thread(app_config.mark_onboarding_complete)
+    except app_config.StoreError as e:
+        return web.json_response({"ok": False, "error": str(e)}, status=500)
+    return web.json_response({"ok": True})
+
+
+def _register_app_routes(app: web.Application) -> None:
+    """The desktop API. A function so tests can mount exactly these."""
+    app.router.add_get("/api/app",                       handle_app_info)
+    app.router.add_post("/api/app/onboarding-complete",  handle_onboarding_complete)
+    app.router.add_get("/api/settings",                  handle_settings_get)
+    app.router.add_put("/api/settings",                  handle_settings_put)
+    app.router.add_post("/api/settings/test",            handle_settings_test)
+    app.router.add_post("/api/settings/import",          handle_settings_import)
+
+
+def _print_ready_line(port: int) -> None:
+    """The one line the desktop shell waits for (`serve --supervised`)."""
+    line = json.dumps({"event": "ready", "port": port, "pid": os.getpid(), "version": VERSION})
+    try:
+        sys.stdout.write(line + "\n")
+        sys.stdout.flush()
+    except (OSError, ValueError):
+        log.warning("Could not write the ready line to stdout; the parent may be gone. "
+                    "Captions carry on.")
 
 
 def _register_spa_routes(app: web.Application, web_dist: Path) -> None:
@@ -6971,6 +6934,26 @@ def _register_spa_routes(app: web.Application, web_dist: Path) -> None:
         log.info(f"React UI: dist not built — / returns a placeholder")
 
 
+# How long cleanup waits for request handlers still running once the open
+# WebSockets have been closed. A backstop: closing them is what makes a stop
+# prompt, and nothing a handler is still doing is worth holding Quit for.
+RUNNER_SHUTDOWN_TIMEOUT_SEC = 3.0
+
+
+async def _close_websockets_on_shutdown(app: web.Application) -> None:
+    n = await app["broadcaster"].close_all()
+    if n:
+        log.info(f"Closed {n} open WebSocket(s) for shutdown")
+
+
+def _make_runner(app: web.Application) -> web.AppRunner:
+    """The AppRunner main() serves with: every open /ws closed first on the
+    way out, and a short ceiling on the rest. A function so a test can stop a
+    real server with a socket open, the way the hall does."""
+    app.on_shutdown.append(_close_websockets_on_shutdown)
+    return web.AppRunner(app, shutdown_timeout=RUNNER_SHUTDOWN_TIMEOUT_SEC)
+
+
 async def main(args):
     broadcaster = Broadcaster()
 
@@ -6982,8 +6965,11 @@ async def main(args):
 
     # Feed registry — manages a list of YouTube CC destinations, each with
     # its own pusher worker. Migrates from the legacy YOUTUBE_STREAM_KEY env
-    # var on first run (writes outputs.json next to .env).
-    feeds_path = Path(__file__).parent / "outputs.json"
+    # var on first run (writes outputs.json in the data dir).
+    data_dir = app_config.data_dir()
+    data_dir.mkdir(parents=True, exist_ok=True)
+    app_config.seed_data_dir()
+    feeds_path = data_dir / "outputs.json"
     feed_registry = FeedRegistry(broadcaster, feeds_path)
     await feed_registry.load()
 
@@ -6991,13 +6977,13 @@ async def main(args):
     # before any downstream surface. rules.json is the hall's own (gitignored);
     # on first run it is seeded from the tracked rules.starter.json, which
     # holds the bad-word rule.
-    rules_path         = Path(__file__).parent / "rules.json"
-    rules_starter_path = Path(__file__).parent / "rules.starter.json"
+    rules_path         = data_dir / "rules.json"
+    rules_starter_path = app_config.resources_dir() / "rules.starter.json"
     rules_registry = RulesRegistry(broadcaster, rules_path, rules_starter_path)
     await rules_registry.load()
 
     # Session recorder — one JSONL + sibling SRT per Start→Stop session.
-    results_dir = Path(__file__).parent / "results"
+    results_dir = data_dir / "results"
     # `results/` is gitignored, so a fresh clone does not have it, and
     # aiohttp's add_static() below refuses to start against a directory that
     # does not exist. Existing working copies already had one from earlier
@@ -7008,16 +6994,8 @@ async def main(args):
 
     # Audio uploads dir — POST /api/upload-audio writes here, the path is
     # then passed to /api/start with source=file. Gitignored.
-    uploads_dir = Path(__file__).parent / "uploads"
+    uploads_dir = data_dir / "uploads"
     uploads_dir.mkdir(parents=True, exist_ok=True)
-
-    # VOD reprocess job registry — drives tools.vod_pipeline.VodPipeline
-    # for the operator UI's Reprocess tab. Persists historical jobs to
-    # vod-jobs.json (gitignored).
-    vod_jobs_path = Path(__file__).parent / "vod-jobs.json"
-    vod_jobs = VodJobRegistry(broadcaster, vod_jobs_path,
-                                results_dir=results_dir, rules_path=rules_path)
-    await vod_jobs.load()
 
     # client_max_size raised so /api/upload-audio can take long audio files.
     # Default aiohttp limit is 1 MiB which would reject anything longer than
@@ -7028,8 +7006,10 @@ async def main(args):
     app["feed_registry"]    = feed_registry
     app["rules_registry"]   = rules_registry
     app["session_recorder"] = session_recorder
-    app["vod_jobs"]         = vod_jobs
     app["uploads_dir"]      = uploads_dir
+    app["mode"]             = "desktop" if getattr(args, "supervised", False) else "cli"
+    app["port"]             = args.port
+    app["log_path"]         = getattr(args, "log_path", None)
     # All runtime-mutable fields go in a single nested dict so we mutate the
     # inner dict (which aiohttp doesn't track) rather than the app dict itself
     # — avoids the "Changing state of started or joined application" warning.
@@ -7074,11 +7054,6 @@ async def main(args):
     app.router.add_get("/api/rules",                   handle_rules_list)
     app.router.add_post("/api/rules",                  handle_rules_create_or_update)
     app.router.add_delete("/api/rules/{rid}",          handle_rules_delete)
-    app.router.add_get("/api/vod-jobs",                handle_vod_jobs_list)
-    app.router.add_post("/api/vod-jobs",               handle_vod_jobs_create)
-    app.router.add_post("/api/vod-jobs/{jid}/cancel",     handle_vod_jobs_cancel)
-    app.router.add_post("/api/vod-jobs/{jid}/transcribe", handle_vod_jobs_transcribe)
-    app.router.add_delete("/api/vod-jobs/{jid}",          handle_vod_jobs_delete)
     app.router.add_post("/api/test-render",            handle_test_render)
     app.router.add_post("/api/shutdown",              handle_shutdown)
     app.router.add_post("/api/overlay-report",         handle_overlay_report)
@@ -7091,6 +7066,7 @@ async def main(args):
     app.router.add_get("/api/sessions",                handle_sessions_list)
     app.router.add_get("/api/sessions/{sid}",          handle_session_get)
     app.router.add_delete("/api/sessions/{sid}",       handle_session_delete)
+    _register_app_routes(app)
     app.router.add_get("/ws",              handle_ws)
 
     # /results/ → results/* (mp4, srt, html previews) for the React UI's
@@ -7102,23 +7078,32 @@ async def main(args):
     # Static dist is built by `cd web && pnpm build`. Routes are
     # registered LAST so the catch-all `/{tail:.*}` doesn't shadow
     # /api/*, /ws, or /results above.
-    _register_spa_routes(app, Path(__file__).parent / "web" / "dist")
+    _register_spa_routes(app, app_config.resources_dir() / "web" / "dist")
 
     # The clean way out. A stray Ctrl+C is refused, so there has to
     # be a deliberate one, and it has to run the same teardown a normal exit
-    # does rather than abandoning the mDNS advert and the VOD worker.
+    # does rather than abandoning the mDNS advert and the YouTube feeds.
     shutdown_event = asyncio.Event()
     app["shutdown_event"] = shutdown_event
     _install_interrupt_policy(asyncio.get_running_loop(), shutdown_event)
 
-    runner = web.AppRunner(app)
+    runner = _make_runner(app)
     await runner.setup()
     site = web.TCPSite(runner, "0.0.0.0", args.port)
-    await site.start()
+    try:
+        await site.start()
+    except OSError as e:
+        # Taken between the check in _cmd_serve and here, or never checked.
+        if not _is_addr_in_use(e):
+            raise
+        await feed_registry.shutdown()
+        await runner.cleanup()
+        raise PortInUseError(args.port) from e
 
-    # Start the VOD jobs worker AFTER the HTTP listener is up so anyone
-    # browsing in immediately sees a healthy server.
-    vod_jobs.start_worker()
+    # The desktop shell waits for exactly this one line on stdout, and only
+    # once the port is really listening.
+    if getattr(args, "supervised", False):
+        _print_ready_line(args.port)
 
     # mDNS advert AFTER the socket is actually bound — guarantees a sidecar
     # that resolves the service and immediately connects won't race with
@@ -7149,7 +7134,6 @@ async def main(args):
         pass
     finally:
         await unregister_mdns_service(mdns_handle)
-        await vod_jobs.shutdown()
         await feed_registry.shutdown()
         await runner.cleanup()
 
@@ -7294,23 +7278,728 @@ class InterruptPolicy:
         )
 
 
-def entry():
-    p = argparse.ArgumentParser()
-    p.add_argument("--port", type=int, default=8765)
-    p.add_argument("--propresenter", action="store_true",
+# ─────────────────────────────────────────────────────────────────────────────
+# The command line
+# ─────────────────────────────────────────────────────────────────────────────
+#
+# One program, `live-captions` installed or `uv run live_captions.py` from a
+# checkout. Bare, or with only the old flags (--port, --propresenter,
+# --log-dir), it is `serve` exactly as before: the mandir PC's logon task runs
+# it that way and must not notice this section exists.
+
+SUBCOMMANDS = ("serve", "config", "migrate", "doctor", "devices", "overlay-gate", "version")
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--data-dir", default=None, metavar="DIR",
+                        help=f"settings and state folder (default: per OS; "
+                             f"${app_config.DATA_DIR_ENV} also works)")
+
+    p = argparse.ArgumentParser(
+        prog="live-captions",
+        description="Live Captions engine. With no command, the same as `serve`.")
+    sub = p.add_subparsers(dest="command", metavar="COMMAND")
+
+    s = sub.add_parser("serve", parents=[common], help="run the captions server (the default)")
+    s.add_argument("--port", type=_port_arg, default=DEFAULT_PORT, metavar="N|auto",
+                   help=f"port to listen on (default {DEFAULT_PORT}, which vMix's overlay URL "
+                        f"names). auto: {DEFAULT_PORT}, else the next free port. Exit code "
+                        f"{EXIT_PORT_IN_USE} if the port is in use")
+    s.add_argument("--propresenter", action="store_true",
                    help="Also push captions to ProPresenter Messages overlay")
-    p.add_argument("--log-dir", default=None,
-                   help=f"Where to write {LOG_FILENAME} (default: logs/ next to "
-                        f"this file; ${LOG_DIR_ENV} also works)")
-    args = p.parse_args()
+    s.add_argument("--log-dir", default=None,
+                   help=f"Where to write {LOG_FILENAME} (default: logs/ in a checkout, "
+                        f"the per-OS log folder installed; ${LOG_DIR_ENV} also works)")
+    s.add_argument("--supervised", action="store_true",
+                   help="run under the desktop app: print one JSON ready line on stdout "
+                        "once listening")
+
+    c = sub.add_parser("config", help="show or change settings")
+    csub = c.add_subparsers(dest="config_command", metavar="ACTION")
+    csub.required = True
+    csub.add_parser("list", parents=[common], help="every setting, its value and where it comes from")
+    g = csub.add_parser("get", parents=[common], help="one setting's value")
+    g.add_argument("key")
+    st = csub.add_parser("set", parents=[common],
+                         help="save a setting; use - as VALUE to read it from stdin "
+                              "(required for keys)")
+    st.add_argument("key")
+    st.add_argument("value")
+    u = csub.add_parser("unset", parents=[common], help="reset a setting to its default")
+    u.add_argument("key")
+    csub.add_parser("path", parents=[common], help="print where the settings file is")
+
+    m = sub.add_parser("migrate", parents=[common],
+                       help="import settings and files from an existing install")
+    m.add_argument("--from", dest="source", required=True, metavar="FOLDER_OR_ENV",
+                   help="the old install's folder, or its .env file")
+
+    d = sub.add_parser("doctor", parents=[common],
+                       help="check keys, devices, port, glossary and data folder; exit 1 on a failure")
+    d.add_argument("--port", type=int, default=8765)
+    d.add_argument("--online", action="store_true",
+                   help="also ask Sarvam and Gemini whether the saved keys work")
+
+    sub.add_parser("devices", parents=[common], help="list audio inputs")
+    sub.add_parser("overlay-gate", help="run the vMix overlay gate (tools/vmix/overlay_gate.py); "
+                                        "its own --help lists its options")
+    sub.add_parser("version", help="print the version")
+    return p
+
+
+def _show(s: "app_config.Setting", value) -> str:
+    if value is None:
+        return "(none)"
+    return app_config.to_env(s, value)
+
+
+def _cmd_config(args) -> int:
+    action = args.config_command
+    if action == "path":
+        print(app_config.config_path())
+        return 0
+    if action == "list":
+        resolved = app_config.resolve()
+        width = max(len(s.key) for s in app_config.SETTINGS)
+        for group in app_config.GROUPS:
+            rows = [s for s in app_config.SETTINGS if s.group == group["id"]]
+            if not rows:
+                continue
+            print(f"# {group['title']}")
+            for s in rows:
+                r = resolved[s.key]
+                shown = ("set" if r["is_set"] else "not set") if s.secret else _show(s, r["value"])
+                print(f"{s.key:<{width}}  {shown:<36}  {r['source']}")
+            print()
+        print(f"# settings file: {app_config.config_path()}")
+        return 0
+
+    key = args.key
+    s = app_config.SETTING.get(key)
+    if s is None:
+        why = app_config.REMOVED_SETTINGS.get(key, "not a setting; see `live-captions config list`")
+        print(f"{key}: {why}", file=sys.stderr)
+        return 2
+
+    if action == "get":
+        r = app_config.resolve()[key]
+        if s.secret:
+            print(f"{'set' if r['is_set'] else 'not set'} ({r['source']})")
+        else:
+            print(_show(s, r["value"]))
+        return 0
+
+    if action == "set":
+        value = args.value
+        if s.secret and value != "-":
+            print(f"{key} is a secret and is never taken on the command line, where it "
+                  f"would stay in shell history and the process list. Use:\n"
+                  f"  live-captions config set {key} -\n"
+                  f"and paste it, or pipe it in.", file=sys.stderr)
+            return 2
+        if value == "-":
+            if sys.stdin.isatty():
+                import getpass
+                value = getpass.getpass(f"{key}: ") if s.secret else input(f"{key}: ")
+            else:
+                value = sys.stdin.read()
+            value = value.strip()
+        try:
+            result = app_config.update({key: value})
+        except app_config.SettingsError as e:
+            for k, msg in e.errors.items():
+                print(f"{k} {msg}", file=sys.stderr)
+            return 2
+        except app_config.StoreError as e:
+            print(str(e), file=sys.stderr)
+            return 1
+        if not result["changed"]:
+            print(f"{key} unchanged.")
+        elif s.applies == "session":
+            print(f"Saved {key}. A running engine uses it from the next Start.")
+        else:
+            print(f"Saved {key}. Restart the engine to apply it.")
+        return 0
+
+    if action == "unset":
+        try:
+            app_config.update({key: None})
+        except (app_config.SettingsError, app_config.StoreError) as e:
+            print(str(e), file=sys.stderr)
+            return 1
+        r = app_config.resolve()[key]
+        if r["source"] == "environment":
+            print(f"Removed the saved {key}, but the environment still sets it, and wins.")
+        elif s.secret:
+            print(f"Removed {key}.")
+        else:
+            print(f"{key} reset to the default ({_show(s, s.default)}). "
+                  f"Restart the engine to apply it.")
+        return 0
+    return 2
+
+
+def _cmd_migrate(args) -> int:
+    try:
+        result = app_config.import_from(args.source)
+    except app_config.SettingsError as e:
+        for k, msg in e.errors.items():
+            print(f"{k} {msg}", file=sys.stderr)
+        return 1
+    except app_config.StoreError as e:
+        print(str(e), file=sys.stderr)
+        return 1
+    print(f"Imported settings: {', '.join(result['imported']) or 'none'}")
+    print(f"Copied files:      {', '.join(result['copied']) or 'none'}")
+    for item in result["skipped"]:
+        print(f"Skipped:           {item}")
+    if result["imported"] or result["copied"]:
+        print("Restart the engine to apply.")
+    return 0
+
+
+# ── When the port is taken ───────────────────────────────────────────────────
+#
+# vMix's overlay URL names port 8765 (ADR 0002), so a taken port is not a
+# detail: it is the difference between captions in the hall and a blank
+# screen. "OSError: [Errno 48]" told nobody what to do. This says which program
+# holds the port, whether it is a Live Captions already running, and the exact
+# command for another port, and `serve` exits with its own code so the desktop
+# shell can tell this apart from a crash.
+
+DEFAULT_PORT = 8765
+EXIT_PORT_IN_USE = 3
+_PORT_LOOKUP_TIMEOUT_SEC = 3.0
+
+
+class PortInUseError(Exception):
+    def __init__(self, port: int):
+        super().__init__(f"port {port} is in use")
+        self.port = port
+
+
+def _port_arg(value: str):
+    """argparse type for `serve --port`: a port number, or `auto`."""
+    if value.strip().lower() == "auto":
+        return "auto"
+    try:
+        port = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"{value!r} is not a port number (or 'auto')")
+    if not 1 <= port <= 65535:
+        raise argparse.ArgumentTypeError(f"{port} is not between 1 and 65535")
+    return port
+
+
+def _is_addr_in_use(e: OSError) -> bool:
+    import errno
+    return (e.errno in {errno.EADDRINUSE, 48, 98, 10048}
+            or getattr(e, "winerror", None) == 10048)
+
+
+def _port_is_free(port: int) -> bool:
+    """Whether the server could own `port` right now, for the overlay too.
+
+    Two binds, both must succeed. 0.0.0.0 is what the server listens on,
+    with SO_REUSEADDR on POSIX as aiohttp does (a socket in TIME_WAIT does
+    not count as taken), never on Windows, where it would let us steal the
+    port. 127.0.0.1 as well, because macOS lets a wildcard bind succeed over
+    a process that holds only 127.0.0.1:port: the new server would start,
+    and vMix's http://127.0.0.1:8765 overlay would still reach the old one,
+    since the more specific bind wins. Nothing is sent to the holder."""
+    import socket
+    for host in ("0.0.0.0", "127.0.0.1"):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            if os.name != "nt":
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                sock.bind((host, port))
+            except OSError:
+                return False
+    return True
+
+
+def find_free_port(start: int, limit: int = 100) -> "int | None":
+    for port in range(start, min(start + limit, 65536)):
+        if _port_is_free(port):
+            return port
+    return None
+
+
+def _self_command() -> str:
+    """How to run this program again, as the person reading would type it."""
+    return "live-captions" if app_config.is_frozen() else "uv run live_captions.py"
+
+
+def _run_quiet(cmd: "list[str]", timeout: float = _PORT_LOOKUP_TIMEOUT_SEC) -> "str | None":
+    """stdout of `cmd`, or None if it is missing, fails, or takes too long."""
+    import subprocess
+    kwargs: dict = {}
+    if os.name == "nt":
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        done = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout,
+                              env={**os.environ, "LC_ALL": "C"}, **kwargs)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if done.returncode != 0 or not done.stdout.strip():
+        return None
+    return done.stdout
+
+
+# Each parser takes the tool's text exactly as it prints it; the tests feed
+# them captured output from each platform.
+
+def _parse_lsof(text: str) -> "list[dict]":
+    """`lsof -nP -iTCP:<port> -sTCP:LISTEN`: COMMAND PID USER FD TYPE ..."""
+    out, seen = [], set()
+    for line in text.splitlines()[1:]:
+        parts = line.split()
+        if len(parts) >= 2 and parts[1].isdigit() and int(parts[1]) not in seen:
+            seen.add(int(parts[1]))
+            out.append({"pid": int(parts[1]), "name": parts[0]})
+    return out
+
+
+_PS_LINE = re.compile(r"^\s*(\d+)\s+(\w{3}\s+\w{3}\s+\d+\s+\d+:\d+:\d+\s+\d{4})\s+(.*\S)\s*$")
+
+
+def _parse_ps(text: str) -> "dict | None":
+    """`ps -o pid=,lstart=,command= -p <pid>`: pid, a five-word start time, the command."""
+    for line in text.splitlines():
+        m = _PS_LINE.match(line)
+        if m:
+            return {"pid": int(m.group(1)), "started": re.sub(r"\s+", " ", m.group(2)),
+                    "command": m.group(3)}
+    return None
+
+
+def _parse_ss(text: str, port: int) -> "list[dict]":
+    """`ss -ltnpH`: State Recv-Q Send-Q Local Peer Process."""
+    out = []
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) < 4 or not parts[3].endswith(f":{port}"):
+            continue
+        m = re.search(r'\("([^"]+)",pid=(\d+)', line)
+        out.append({"pid": int(m.group(2)), "name": m.group(1)} if m else {"pid": None, "name": None})
+    return out
+
+
+def _parse_powershell(text: str) -> "dict | None":
+    """The JSON the PowerShell lookup below prints."""
+    try:
+        data = json.loads(text.strip())
+    except ValueError:
+        return None
+    if isinstance(data, list):
+        data = data[0] if data else None
+    if not isinstance(data, dict) or data.get("pid") in (None, ""):
+        return None
+    return {"pid": int(data["pid"]), "name": data.get("name"),
+            "command": data.get("command"), "started": data.get("started")}
+
+
+def _parse_netstat(text: str, port: int) -> "int | None":
+    """`netstat -ano -p TCP`: Proto Local Foreign State PID."""
+    for line in text.splitlines():
+        parts = line.split()
+        if (len(parts) >= 5 and parts[0].upper() == "TCP" and parts[1].endswith(f":{port}")
+                and parts[3].upper() == "LISTENING" and parts[4].isdigit()):
+            return int(parts[4])
+    return None
+
+
+def _parse_tasklist(text: str) -> "str | None":
+    """`tasklist /FI "PID eq <pid>" /FO CSV /NH`: "name","pid",..."""
+    import csv
+    for row in csv.reader(text.splitlines()):
+        if len(row) >= 2 and row[1].strip().isdigit():
+            return row[0]
+    return None
+
+
+_PS_LOOKUP = (
+    "$c = Get-NetTCPConnection -LocalPort {port} -State Listen -ErrorAction SilentlyContinue "
+    "| Select-Object -First 1; "
+    "if ($c) {{ $p = Get-CimInstance Win32_Process -Filter \"ProcessId=$($c.OwningProcess)\"; "
+    "[pscustomobject]@{{pid=$c.OwningProcess; name=$p.Name; command=$p.CommandLine; "
+    "started=$(if ($p.CreationDate) {{ $p.CreationDate.ToString('yyyy-MM-dd HH:mm:ss') }} "
+    "else {{ $null }})}} | ConvertTo-Json -Compress }}"
+)
+
+
+def _os_port_holder(port: int) -> "dict | None":
+    """The process listening on `port`, as far as this OS will say:
+    {"pid", "name", "command", "started", "via"}, or None."""
+    if sys.platform == "win32":
+        found = _parse_powershell(_run_quiet(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command",
+             _PS_LOOKUP.format(port=port)]) or "")
+        if found:
+            return {**found, "via": "Get-NetTCPConnection"}
+        pid = _parse_netstat(_run_quiet(["netstat", "-ano", "-p", "TCP"]) or "", port)
+        if pid is None:
+            return None
+        name = _parse_tasklist(_run_quiet(
+            ["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"]) or "")
+        return {"pid": pid, "name": name, "command": None, "started": None, "via": "netstat"}
+
+    listeners = _parse_lsof(_run_quiet(
+        ["lsof", "-nP", f"-iTCP:{port}", "-sTCP:LISTEN"]) or "")
+    via = "lsof"
+    if not listeners and sys.platform.startswith("linux"):
+        listeners = _parse_ss(_run_quiet(["ss", "-ltnpH"]) or "", port)
+        via = "ss"
+    if not listeners:
+        return None
+    first = listeners[0]
+    holder = {"pid": first["pid"], "name": first["name"], "command": None,
+              "started": None, "via": via}
+    if first["pid"] is not None:
+        ps = _parse_ps(_run_quiet(
+            ["ps", "-o", "pid=,lstart=,command=", "-p", str(first["pid"])]) or "")
+        if ps:
+            holder["command"], holder["started"] = ps["command"], ps["started"]
+    return holder
+
+
+def _http_json(url: str, timeout: float = 2.0):
+    import urllib.request
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except Exception:
+        return None
+
+
+def describe_port_holder(port: int) -> dict:
+    """Who is on `port`. `kind`: "ours" (this engine, answering /api/app),
+    "legacy" (an older Live Captions: /api/config answers, /api/app does not),
+    "other" (a process the OS named), or "unknown"."""
+    holder = {"port": port, "kind": "unknown", "pid": None, "name": None, "command": None,
+              "started": None, "version": None, "app_name": None, "via": None}
+    info = _http_json(f"http://127.0.0.1:{port}/api/app")
+    if isinstance(info, dict) and info.get("name") == "live-captions":
+        holder.update(kind="ours", version=info.get("version"), pid=info.get("pid"))
+    else:
+        cfg = _http_json(f"http://127.0.0.1:{port}/api/config")
+        if isinstance(cfg, dict) and "appName" in cfg and "sarvamLangs" in cfg:
+            holder.update(kind="legacy", app_name=cfg.get("appName"))
+    found = _os_port_holder(port)
+    if found:
+        for k in ("name", "command", "started", "via"):
+            holder[k] = found.get(k)
+        if holder["pid"] is None:
+            holder["pid"] = found.get("pid")
+        if holder["kind"] == "unknown":
+            holder["kind"] = "other"
+    return holder
+
+
+def _process_phrase(h: dict) -> str:
+    what = h.get("command") or h.get("name")
+    bits = []
+    if h.get("pid") is not None:
+        bits.append(f"pid {h['pid']}")
+    if what:
+        bits.append(what)
+    phrase = ", ".join(bits)
+    if h.get("started"):
+        phrase += f", started {h['started']}"
+    return phrase
+
+
+def holder_summary(h: dict) -> str:
+    """One line: who holds the port."""
+    port = h["port"]
+    if h["kind"] == "ours":
+        return (f"Live Captions {h.get('version') or '?'} is already running on port {port}"
+                + (f" (pid {h['pid']})" if h.get("pid") is not None else ""))
+    proc = _process_phrase(h)
+    if h["kind"] == "legacy":
+        name = f' ("{h["app_name"]}")' if h.get("app_name") else ""
+        return (f"an older Live Captions{name} holds port {port}"
+                + (f": {proc}" if proc else ""))
+    if h["kind"] == "other" and proc:
+        return f"port {port} is held by {proc}"
+    if h["kind"] == "other":
+        return f"port {port} is held by a process this machine would not name"
+    return f"port {port} is in use, and this machine could not tell which program holds it"
+
+
+def port_in_use_message(h: dict, free: "int | None") -> str:
+    port = h["port"]
+    lines = [f"Port {port} is already in use, so the captions server cannot start."]
+    if h["kind"] == "ours":
+        lines.append(f"{holder_summary(h)[0].upper()}{holder_summary(h)[1:]}. Open "
+                     f"http://127.0.0.1:{port}/ to use it; a second copy is not needed.")
+    elif h["kind"] == "legacy":
+        lines.append(f"{holder_summary(h)[0].upper()}{holder_summary(h)[1:]}. Stop it first "
+                     f"(stop-captions, or end that process), then start this one.")
+    else:
+        lines.append(f"{holder_summary(h)[0].upper()}{holder_summary(h)[1:]}.")
+    if free is not None:
+        lead = "To run a second copy anyway" if h["kind"] == "ours" else "To start on another port instead"
+        lines.append(f"{lead}:  {_self_command()} serve --port {free}")
+        if port == DEFAULT_PORT or free != DEFAULT_PORT:
+            lines.append(f"Note: vMix's overlay input points at "
+                         f"http://127.0.0.1:{DEFAULT_PORT}/?overlay=1. On port {free} the hall "
+                         f"screen shows nothing until that URL is changed to match.")
+    else:
+        lines.append(f"No free port found near {port} either.")
+    return "\n".join(lines)
+
+
+def _report_port_in_use(port: int) -> None:
+    """Say it plainly on stderr, and in the log."""
+    h = describe_port_holder(port)
+    free = find_free_port(port + 1)
+    msg = port_in_use_message(h, free)
+    try:
+        print("\n" + msg + "\n", file=sys.stderr, flush=True)
+    except (OSError, ValueError):
+        pass
+    for line in msg.splitlines():
+        log.error(line)
+
+
+def _resolve_auto_port() -> "int | None":
+    """`--port auto`: 8765 if free, else the next free one, said loudly,
+    because the overlay URL vMix holds names 8765."""
+    if _port_is_free(DEFAULT_PORT):
+        log.info(f"--port auto: {DEFAULT_PORT} is free, using it")
+        return DEFAULT_PORT
+    h = describe_port_holder(DEFAULT_PORT)
+    free = find_free_port(DEFAULT_PORT + 1)
+    if free is None:
+        return None
+    msg = "\n".join([
+        "!" * 72,
+        f"--port auto: {DEFAULT_PORT} is taken ({holder_summary(h)}).",
+        f"USING PORT {free} INSTEAD.",
+        f"Operator page: http://127.0.0.1:{free}/",
+        f"Overlay URL:   http://127.0.0.1:{free}/?overlay=1",
+        f"vMix's preset points at port {DEFAULT_PORT}: the hall screen shows NOTHING until",
+        f"the browser input's URL is changed to port {free} and the preset saved.",
+        "!" * 72,
+    ])
+    try:
+        print("\n" + msg + "\n", file=sys.stderr, flush=True)
+    except (OSError, ValueError):
+        pass
+    for line in msg.splitlines():
+        log.warning(line)
+    return free
+
+
+def _cmd_doctor(args) -> int:
+    rows: list[tuple[str, str, str]] = []
+
+    def add(level: str, what: str, detail: str) -> None:
+        rows.append((level, what, detail))
+
+    # Data folder and settings file.
+    d = app_config.data_dir()
+    try:
+        d.mkdir(parents=True, exist_ok=True)
+        probe = d / f".doctor-{os.getpid()}"
+        probe.write_text("ok", encoding="utf-8")
+        probe.unlink()
+        add("OK", "Data folder", f"{d} (writable)")
+        # What `serve` does first, so a fresh install checked before its first
+        # start is judged on the glossary it is about to get. Never overwrites.
+        app_config.seed_data_dir()
+    except OSError as e:
+        add("FAIL", "Data folder", f"{d} is not writable: {e}")
+    try:
+        app_config.load_store(strict=True)
+        cfg = app_config.config_path()
+        add("OK", "Settings file", str(cfg) if cfg.exists() else f"none yet at {cfg}; defaults in use")
+    except app_config.StoreError as e:
+        add("FAIL", "Settings file", str(e))
+
+    # Keys. Present is not the same as working, and the line says which it checked.
+    resolved = app_config.resolve()
+    needed = "GEMINI_API_KEY" if SPEECH_SERVICE == "gemini" else "SARVAM_API_KEY"
+    for key, service in (("SARVAM_API_KEY", "sarvam"), ("GEMINI_API_KEY", "gemini")):
+        label = app_config.SETTING[key].label
+        r = resolved[key]
+        if r["is_set"]:
+            if args.online:
+                res = asyncio.run(probe_service_key(service, app_config.secret_value(key) or ""))
+                add("OK" if res["ok"] else "FAIL", label, res["message"])
+            else:
+                add("OK", label, f"set ({r['source']}); not checked online, "
+                                 f"run `doctor --online` to verify it works")
+        elif r["source"] == "config":
+            add("FAIL", label, "saved, but could not be read back from the keychain; save it again")
+        elif key == needed:
+            add("FAIL", label, f"not set, and {speech_service_label()} needs it to listen")
+        elif key == "GEMINI_API_KEY" and TRANSLATOR == "gemini":
+            add("WARN", label, "not set: every line will come from Mayura, unbriefed")
+        else:
+            add("WARN", label, "not set: no Mayura rung, so a line Gemini cannot translate "
+                               "goes up as the source text")
+
+    # The glossary is the quality margin, so a missing one is a failure.
+    gpath = Path(GLOSSARY_PATH)
+    if not gpath.is_file():
+        add("FAIL", "Glossary", f"no file at {gpath}: the translator would run unbriefed")
+    else:
+        brief, terms = load_glossary(str(gpath))
+        if terms:
+            add("OK", "Glossary", f"{gpath}: {len(terms)} terms"
+                                  + ("" if brief else ", no brief"))
+        else:
+            add("FAIL", "Glossary", f"{gpath} has no terms (or did not parse); see the log line above")
+
+    # The operator page and the overlay.
+    dist = app_config.resources_dir() / "web" / "dist" / "index.html"
+    if dist.is_file():
+        add("OK", "Operator page", f"built ({dist.parent})")
+    else:
+        add("FAIL", "Operator page", f"not built: no {dist}; the overlay would be blank")
+
+    # Audio inputs.
+    try:
+        devices = list_audio_devices()
+        usable = [x for x in devices if x.get("worksAt16k")]
+        if not devices:
+            add("FAIL", "Audio inputs", "none found")
+        elif not usable:
+            add("FAIL", "Audio inputs", f"{len(devices)} found, none works at 16 kHz")
+        else:
+            add("OK", "Audio inputs", f"{len(devices)} found, {len(usable)} work at 16 kHz")
+    except Exception as e:
+        add("FAIL", "Audio inputs", f"could not list them: {type(e).__name__}: {e}")
+
+    # The port vMix's overlay URL names.
+    if _port_is_free(args.port):
+        add("OK", "Port", f"{args.port} is free")
+    else:
+        h = describe_port_holder(args.port)
+        if h["kind"] == "ours":
+            add("OK", "Port", holder_summary(h))
+        else:
+            free = find_free_port(args.port + 1)
+            hint = f"; free instead: {_self_command()} serve --port {free}" if free else ""
+            add("FAIL", "Port", holder_summary(h) + hint)
+
+    # Where the log will go.
+    ld = app_config.log_dir()
+    try:
+        ld.mkdir(parents=True, exist_ok=True)
+        probe = ld / f".doctor-{os.getpid()}"
+        probe.write_text("ok", encoding="utf-8")
+        probe.unlink()
+        add("OK", "Log folder", f"{ld} (writable)")
+    except OSError as e:
+        add("WARN", "Log folder", f"{ld} is not writable ({e}); the server falls back "
+                                  f"to another folder and says which on its first line")
+
+    width = max(len(w) for _, w, _ in rows)
+    for level, what, detail in rows:
+        print(f"[{level:^4}] {what:<{width}}  {detail}")
+    failures = sum(1 for level, _, _ in rows if level == "FAIL")
+    print()
+    print(f"{failures} failure(s)." if failures else "All checks passed.")
+    return 1 if failures else 0
+
+
+def _cmd_devices(args) -> int:
+    try:
+        devices = list_audio_devices()
+    except Exception as e:
+        print(f"Could not list audio inputs: {type(e).__name__}: {e}", file=sys.stderr)
+        return 1
+    if not devices:
+        print("No audio inputs found.")
+        return 0
+    for x in devices:
+        notes = []
+        if x.get("default"):
+            notes.append("default")
+        if not x.get("worksAt16k"):
+            notes.append("does NOT work at 16 kHz")
+        print(f"{x['id']:>3}  {x['name']}" + (f"  [{', '.join(notes)}]" if notes else ""))
+    return 0
+
+
+def _cmd_overlay_gate(rest: "list[str]") -> None:
+    """Delegate to the gate's own main(), pointing it at this install's data and
+    log folders unless told otherwise. From a checkout those are the paths it
+    always used."""
+    argv: list[str] = []
+    skip = False
+    for i, a in enumerate(rest):
+        if skip:
+            skip = False
+            continue
+        if a == "--data-dir":
+            skip = True
+            continue
+        if a.startswith("--data-dir="):
+            continue
+        argv.append(a)
+    if not any(a == "--settings" or a.startswith("--settings=") for a in argv):
+        argv += ["--settings", str(app_config.data_dir() / "overlay-gate.json")]
+    if not any(a == "--log-dir" or a.startswith("--log-dir=") for a in argv):
+        argv += ["--log-dir", str(app_config.log_dir())]
+    from tools.vmix import overlay_gate
+    overlay_gate.main(argv)
+
+
+def entry(argv: "list[str] | None" = None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv and argv[0] == "overlay-gate":
+        explicit = app_config.data_dir_from_argv(argv[1:])
+        if explicit:
+            app_config.set_data_dir(explicit)
+        return _cmd_overlay_gate(argv[1:])
+    if not argv or (argv[0].startswith("-") and argv[0] not in ("-h", "--help")):
+        argv = ["serve"] + argv
+    args = _build_parser().parse_args(argv)
+    if getattr(args, "data_dir", None):
+        app_config.set_data_dir(args.data_dir)
+
+    if args.command == "serve":
+        return _cmd_serve(args)
+    if args.command == "version":
+        print(f"live-captions {VERSION} ({build_commit()})")
+        return None
+    handlers = {"config": _cmd_config, "migrate": _cmd_migrate,
+                "doctor": _cmd_doctor, "devices": _cmd_devices}
+    code = handlers[args.command](args)
+    if code:
+        raise SystemExit(code)
+    return None
+
+
+def _cmd_serve(args):
+    # Under the desktop app the engine outlives its parent: a crashed window
+    # must not take the hall's captions with it.
+    if getattr(args, "supervised", False) and hasattr(signal, "SIGHUP"):
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
 
     log_path = configure_logging(args.log_dir)
+    args.log_path = str(log_path) if log_path else None
 
     # A banner, so a log covering a fortnight can be cut at the restarts.
     # Reconstructing outage 1 meant reading Task Scheduler for the times
     # this line would have printed for free.
     log.info("=" * 64)
     log.info(f"Live captions starting - pid {os.getpid()}, port {args.port}")
+    log.info(f"Version {VERSION} ({build_commit()}), "
+             f"{'desktop' if getattr(args, 'supervised', False) else 'cli'} mode, "
+             f"data folder {app_config.data_dir()}")
+    store = app_config.load_store()
+    overridden = [s.key for s in app_config.SETTINGS if app_config.env_locked(s.key)
+                  and (s.key in store["values"] or s.key in store["secrets"])]
+    if overridden:
+        log.warning("Saved in the app but overridden by the environment: "
+                    + ", ".join(overridden))
     if log_path:
         log.info(f"Log file: {log_path}")
     else:
@@ -7319,11 +8008,28 @@ def entry():
             f"and the log dies with the window. Set {LOG_DIR_ENV} to a writable path."
         )
 
+    # The port, before anything else starts: a taken one is said plainly and
+    # exits with its own code, never as a traceback.
+    if args.port == "auto":
+        chosen = _resolve_auto_port()
+        if chosen is None:
+            _report_port_in_use(DEFAULT_PORT)
+            log.info(f"Live captions exiting - pid {os.getpid()} - port in use")
+            raise SystemExit(EXIT_PORT_IN_USE)
+        args.port = chosen
+    elif not _port_is_free(args.port):
+        _report_port_in_use(args.port)
+        log.info(f"Live captions exiting - pid {os.getpid()} - port in use")
+        raise SystemExit(EXIT_PORT_IN_USE)
+
     # Every way this process can end, named in the log, because the whole
     # point of the file is that the next reader does not have to guess.
     outcome = "unknown"
     try:
         asyncio.run(main(args))
+    except PortInUseError as e:
+        outcome = "port in use"
+        _report_port_in_use(e.port)
     except KeyboardInterrupt:
         # On Windows a console close arrives here too.
         outcome = "Ctrl+C"
@@ -7350,6 +8056,8 @@ def entry():
     # A crash that reports success is how a machine ends up believed healthy.
     if outcome == "CRASHED":
         raise SystemExit(1)
+    if outcome == "port in use":
+        raise SystemExit(EXIT_PORT_IN_USE)
 
 
 if __name__ == "__main__":

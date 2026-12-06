@@ -186,18 +186,24 @@ def test_the_number_of_presses_is_configurable(presses: int):
 class StubRequest:
     """Enough of an aiohttp request for the shutdown handler."""
 
-    def __init__(self, remote: str, app: dict, headers: dict | None = None):
+    method = "POST"
+    path = "/api/shutdown"
+
+    def __init__(self, remote: str, app: dict, headers: dict | None = None,
+                 host: str = "127.0.0.1:8765"):
         self.remote = remote
         self.app = app
         self.headers = headers if headers is not None else {}
+        self.host = host
 
 
 def _control_headers() -> dict:
     return {SHUTDOWN_HEADER: SHUTDOWN_HEADER_VALUE}
 
 
-async def _call_shutdown(remote: str, app: dict, headers: dict | None = None):
-    return await handle_shutdown(StubRequest(remote, app, headers))
+async def _call_shutdown(remote: str, app: dict, headers: dict | None = None,
+                         host: str = "127.0.0.1:8765"):
+    return await handle_shutdown(StubRequest(remote, app, headers, host))
 
 
 async def test_shutdown_from_the_machine_itself_stops_the_server():
@@ -250,6 +256,35 @@ async def test_a_web_page_open_on_the_mandir_pc_cannot_stop_the_captions():
 
     assert response.status == 403
     assert not event.is_set()
+
+
+async def test_a_page_on_a_rebound_domain_cannot_stop_the_captions():
+    """DNS rebinding: a page on evil.example whose name re-resolves to
+    127.0.0.1 is same-origin with this server, so it CAN set the header. What
+    it cannot change is the Host header it sends, which still names its own
+    domain."""
+    event = asyncio.Event()
+
+    response = await _call_shutdown("127.0.0.1", {"shutdown_event": event},
+                                    _control_headers(), host="evil.example:8765")
+
+    assert response.status == 403
+    assert not event.is_set()
+
+
+async def test_remote_shutdown_needs_remote_admin_switched_on(monkeypatch):
+    """ALLOW_REMOTE_ADMIN=on opens it to the network, and the header is still
+    required."""
+    monkeypatch.setenv("ALLOW_REMOTE_ADMIN", "on")
+    event = asyncio.Event()
+
+    refused = await _call_shutdown("192.168.1.50", {"shutdown_event": event})
+    assert refused.status == 403
+
+    response = await _call_shutdown("192.168.1.50", {"shutdown_event": event},
+                                    _control_headers())
+    assert response.status == 200
+    await asyncio.wait_for(event.wait(), timeout=2.0)
 
 
 async def test_the_wrong_header_value_is_refused_too():

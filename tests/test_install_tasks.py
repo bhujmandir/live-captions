@@ -259,6 +259,9 @@ def _tracked_text_files():
     for name in out.decode("utf-8").split("\0"):
         if not name or Path(name).name in ("uv.lock", "pnpm-lock.yaml"):
             continue
+        # Deleted in the working tree but not yet committed: not published.
+        if not (ROOT / name).is_file():
+            continue
         data = (ROOT / name).read_bytes()
         if b"\0" in data:
             continue
@@ -275,11 +278,19 @@ def test_published_files_carry_no_development_trail():
     # `color: #888`, `solid #333`) is not a tracker number. Assembled from fragments, as above.
     tracker = r"(?<![\w&/:])(?<!: )(?<!solid )#\d{1,4}\b"
     words = [r"\b" + "man" + "ish" + r"\b", r"\bthe " + "own" + r"er\b",
-             "vajra" + "tech", "runs-" + "on:", "mandir" + "-pc"]
+             "vajra" + "tech", "mandir" + "-pc"]
     banned = re.compile("(?i)" + "|".join([tracker] + words))
+    # Outside the CI workflows, where it is required syntax, a runner label is a trail too.
+    runner = re.compile("(?i)" + "runs-" + "on:")
+
+    def _hit(name: str, line: str) -> bool:
+        if banned.search(line):
+            return True
+        return not name.startswith(".github/workflows/") and bool(runner.search(line))
+
     hits = [f"{name}:{n}: {line.strip()}"
             for name, text in _tracked_text_files()
-            for n, line in enumerate(text.splitlines(), 1) if banned.search(line)]
+            for n, line in enumerate(text.splitlines(), 1) if _hit(name, line)]
     assert not hits, "\n".join(hits)
 
 

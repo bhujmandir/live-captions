@@ -419,15 +419,3 @@ def test_the_live_rules_file_is_not_tracked():
         pytest.skip("not a git checkout")
     assert ignored.returncode == 0, "rules.json must be gitignored"
 
-
-# ── The VOD pipeline reads the same live file ────────────────────────────
-
-@pytest.mark.parametrize("encoding", ["utf-8", "cp1252"])
-def test_the_vod_pipeline_reads_the_live_rules_file_in_either_encoding(tmp_path, encoding):
-    from tools import vod_pipeline
-
-    path = tmp_path / "rules.json"
-    path.write_bytes(json.dumps({"version": 1, "rules": [
-        {"id": "x", "pattern": "kutri", "replacement": "…"},
-    ]}, ensure_ascii=False).encode(encoding))
-    assert [r.replacement for r in vod_pipeline.load_rules(path)] == ["…"]

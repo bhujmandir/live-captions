@@ -167,10 +167,21 @@ class TestWhereTheLogGoes:
         # in the checkout — gitignored, so invisible rather than harmless,
         # and it fails outright on a read-only checkout.
         monkeypatch.delenv(live_captions.LOG_DIR_ENV, raising=False)
+        # From a checkout with no data-dir override, which is how the mandir
+        # PC runs it. The suite itself runs with an override (conftest).
+        monkeypatch.delenv(live_captions.app_config.DATA_DIR_ENV, raising=False)
+        monkeypatch.setattr(live_captions.app_config, "_data_dir_override", None)
 
         first = live_captions._log_dir_candidates(None)[0]
 
         assert first == Path(live_captions.__file__).resolve().parent / "logs"
+
+    def test_an_overridden_data_dir_takes_its_logs_with_it(self, monkeypatch, tmp_path):
+        # A scratch run with --data-dir must not write into the checkout's log.
+        monkeypatch.delenv(live_captions.LOG_DIR_ENV, raising=False)
+        monkeypatch.setenv(live_captions.app_config.DATA_DIR_ENV, str(tmp_path))
+
+        assert live_captions._log_dir_candidates(None)[0] == tmp_path / "logs"
 
     def test_it_falls_back_before_giving_up(self, monkeypatch):
         # The order matters to the troubleshooting table in docs/how-it-works.md: a

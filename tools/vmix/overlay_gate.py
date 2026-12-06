@@ -41,6 +41,11 @@ settings, graces, overlay URL) come from `overlay-gate.json` in the checkout,
 next to `.env`. A missing file, or a missing key, means the default below;
 `overlay-gate.example.json` lists every key. The log says which.
 
+`--captions-port N` (the desktop app, when the server is not on 8765) moves
+`captions_server` and `overlay_url` to port N if they are the default server
+(127.0.0.1 or localhost on 8765); a hall's own host or port is left alone,
+with a WARNING. A navigate changes vMix's live page only, never the preset.
+
 `Gate.step()` is the whole behaviour: one look at vMix and at the server,
 and the requests that follow from it. `main()` repeats it once a second.
 Importing this module starts nothing.
@@ -154,6 +159,77 @@ def _overlay_url_problem(url: str) -> str | None:
             return (f"profile={'&profile='.join(names)} is not a profile name "
                     "(1-32 lowercase letters, digits or hyphens)")
     return None
+
+
+# The captions server's port that the defaults, the vMix preset and WINDOWS.md
+# all name. The desktop app moves the server off it when something else holds
+# it, and restarts the gate with --captions-port.
+DEFAULT_CAPTIONS_PORT = 8765
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost"})
+
+
+def with_captions_port(url: str, port: int) -> str | None:
+    """`url` moved to `port`, or None if `url` is not the default server.
+
+    The default server is http://127.0.0.1:8765 or http://localhost:8765, the
+    port written out. Only the port changes: the host is kept as written, and
+    the path and query are kept byte for byte (a comma stays a comma, a %2C
+    stays a %2C). Any other host or port is a hall's own choice: None."""
+    try:
+        parts = urllib.parse.urlsplit(url)
+        written_port = parts.port
+    except ValueError:
+        return None
+    if (parts.scheme != "http" or parts.username or parts.password
+            or (parts.hostname or "").lower() not in _LOOPBACK_HOSTS
+            or written_port != DEFAULT_CAPTIONS_PORT):
+        return None
+    head = f"{parts.scheme}://{parts.netloc}"
+    if not url.startswith(head):
+        return None
+    host = parts.netloc.rsplit(":", 1)[0]
+    return f"{parts.scheme}://{host}:{port}{url[len(head):]}"
+
+
+def _is_loopback_on(url: str, port: int) -> bool:
+    try:
+        parts = urllib.parse.urlsplit(url)
+        return ((parts.hostname or "").lower() in _LOOPBACK_HOSTS
+                and parts.port == port)
+    except ValueError:
+        return False
+
+
+def apply_captions_port(s: Settings, port: int | None, say, warn) -> Settings:
+    """The settings with the captions server on `port` (--captions-port).
+
+    `overlay_url` and `captions_server` move only when they are the default
+    server (see `with_captions_port`); a customised one is left alone, with a
+    WARNING naming it. Off the default port, the move itself is a WARNING:
+    the vMix preset still names 8765."""
+    if port is None or port == DEFAULT_CAPTIONS_PORT:
+        return s
+    changes = {}
+    for name in ("overlay_url", "captions_server"):
+        current = getattr(s, name)
+        moved = with_captions_port(current, port)
+        if moved is None and _is_loopback_on(current, port):
+            continue   # already there: nothing to move, nothing to warn about
+        if moved is None:
+            warn(f"WARNING: --captions-port {port}: {name} {current} is not the default "
+                 f"server (127.0.0.1 or localhost on {DEFAULT_CAPTIONS_PORT}), so it "
+                 "is left as it is. If the captions server is on port "
+                 f"{port}, change {name} to match.")
+        else:
+            changes[name] = moved
+    if changes:
+        warn(f"WARNING: the captions server is on port {port}, not "
+             f"{DEFAULT_CAPTIONS_PORT}. "
+             + "; ".join(f"{name} {getattr(s, name)} -> {url}"
+                         for name, url in changes.items())
+             + ". The vMix preset still names port "
+             f"{DEFAULT_CAPTIONS_PORT}.")
+    return dataclasses.replace(s, **changes)
 
 
 def _as_kind_of(default, value):
@@ -582,6 +658,16 @@ def run(gate: Gate, poll_sec: float, *, steps: int | None = None) -> None:
         n += 1
 
 
+def _port(value: str) -> int:
+    try:
+        port = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"{value!r} is not a port number") from None
+    if not 1 <= port <= 65535:
+        raise argparse.ArgumentTypeError(f"{port} is not a port (1-65535)")
+    return port
+
+
 def main(argv: list[str] | None = None, *, steps: int | None = None) -> None:
     p = argparse.ArgumentParser(description="Follow vMix's overlay button: "
                                 "on starts the captions, off for the grace stops them.")
@@ -590,6 +676,10 @@ def main(argv: list[str] | None = None, *, steps: int | None = None) -> None:
                    "in the checkout)")
     p.add_argument("--log-dir", type=Path, default=LOG_DIR,
                    help="where overlay-gate.log goes (default: logs/ in the checkout)")
+    p.add_argument("--captions-port", type=_port, default=None, metavar="N",
+                   help=f"the captions server's port, when it is not "
+                   f"{DEFAULT_CAPTIONS_PORT}: moves overlay_url and captions_server "
+                   "to it if they are the default server")
     args = p.parse_args(argv)
 
     path = configure_log(args.log_dir)
@@ -597,12 +687,19 @@ def main(argv: list[str] | None = None, *, steps: int | None = None) -> None:
     if path is None:
         say(f"could not open a log file in {args.log_dir}: logging to the console only")
     s = load_settings(args.settings, say)
+    s = apply_captions_port(s, args.captions_port, say,
+                            logging.getLogger(LOGGER).warning)
     if not s.device_name:
         say(f"no device_name set: using the server's default input. Set the hall's "
             f"input in {args.settings.name} (see WINDOWS.md)")
     say(f"overlay gate armed: follows overlay {s.overlay} carrying '{s.input_title}', "
         f"start at once, stop after {s.stop_grace_sec:g}s off; device "
         f"{_device_for_log(s)}, speech {s.speech}")
+    say(f"captions server {s.captions_server}. If overlay {s.overlay} is ON and no "
+        f"overlay surface reports for {s.navigate_grace_sec:g}s, '{s.input_title}' is "
+        f"navigated to {s.overlay_url}. BrowserNavigate changes only the live page, "
+        "not the saved vMix preset: after a vMix restart the input loads the preset's "
+        "URL again, and is navigated again if no overlay surface reports.")
 
     gate = Gate(s, VmixApi(s.vmix_api), CaptionsServer(s.captions_server), say)
     run(gate, s.poll_sec, steps=steps)

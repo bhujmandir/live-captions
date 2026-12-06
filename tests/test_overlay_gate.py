@@ -901,3 +901,136 @@ class TestTheEntryPoint:
         logging.getLogger(overlay_gate.LOGGER).info("overlay 2 ON")
 
         assert "overlay 2 ON" in path.read_text(encoding="utf-8")
+
+
+# ── --captions-port: the desktop app moved the server off 8765 ─────────────
+
+class TestTheCaptionsPort:
+    """The desktop app starts the server on the next free port when something
+    else holds 8765, and restarts the gate with --captions-port. The gate must
+    then talk to that server and navigate vMix to it, or the hall screen shows
+    whatever holds 8765."""
+
+    @pytest.mark.parametrize("url, moved", [
+        ("http://127.0.0.1:8765", "http://127.0.0.1:8766"),
+        ("http://127.0.0.1:8765/?overlay=1&lines=2",
+         "http://127.0.0.1:8766/?overlay=1&lines=2"),
+        # The host is kept as written.
+        ("http://localhost:8765/?overlay=1", "http://localhost:8766/?overlay=1"),
+        ("http://LocalHost:8765/?overlay=1", "http://LocalHost:8766/?overlay=1"),
+        # The query is kept byte for byte: commas stay commas (the navigate
+        # encodes them), an already-encoded %2C stays %2C.
+        ("http://127.0.0.1:8765/?overlay=1&area=0,800,1920,280",
+         "http://127.0.0.1:8766/?overlay=1&area=0,800,1920,280"),
+        ("http://127.0.0.1:8765/?overlay=1&area=0%2C800%2C1920%2C280",
+         "http://127.0.0.1:8766/?overlay=1&area=0%2C800%2C1920%2C280"),
+        # A hall's own choices are not the default server.
+        ("http://192.168.1.20:8765/?overlay=1", None),
+        ("http://captions-pc:8765/?overlay=1", None),
+        ("http://127.0.0.1:9000/?overlay=1", None),
+        ("http://127.0.0.1/?overlay=1", None),
+        ("https://127.0.0.1:8765/?overlay=1", None),
+        ("not a url", None),
+    ])
+    def test_only_the_default_server_moves(self, url, moved):
+        assert overlay_gate.with_captions_port(url, 8766) == moved
+
+    def test_the_defaults_both_move_and_the_log_says_so_loudly(self):
+        said, warned = [], []
+        s = overlay_gate.apply_captions_port(overlay_gate.DEFAULTS, 8766,
+                                             said.append, warned.append)
+        assert s.captions_server == "http://127.0.0.1:8766"
+        assert s.overlay_url == overlay_gate.DEFAULTS.overlay_url.replace(":8765/", ":8766/")
+        [line] = warned
+        assert line.startswith("WARNING:")
+        assert overlay_gate.DEFAULTS.overlay_url in line and s.overlay_url in line
+        assert "http://127.0.0.1:8765 -> http://127.0.0.1:8766" in line
+
+    def test_a_customised_url_is_left_alone_with_a_warning(self):
+        custom = "http://192.168.1.20:8765/?overlay=1&lines=2"
+        warned = []
+        s = overlay_gate.apply_captions_port(
+            dataclasses.replace(overlay_gate.DEFAULTS, overlay_url=custom),
+            8766, lambda _: None, warned.append)
+        assert s.overlay_url == custom
+        assert s.captions_server == "http://127.0.0.1:8766"
+        assert any(custom in w and "left as it is" in w for w in warned), warned
+
+    @pytest.mark.parametrize("port", [None, 8765])
+    def test_the_default_port_changes_nothing(self, port):
+        warned = []
+        s = overlay_gate.apply_captions_port(overlay_gate.DEFAULTS, port,
+                                             lambda _: None, warned.append)
+        assert s == overlay_gate.DEFAULTS and warned == []
+
+    def test_a_url_already_on_the_port_is_not_warned_about(self):
+        warned = []
+        s = overlay_gate.apply_captions_port(
+            dataclasses.replace(overlay_gate.DEFAULTS,
+                                captions_server="http://127.0.0.1:8766"),
+            8766, lambda _: None, warned.append)
+        assert s.captions_server == "http://127.0.0.1:8766"
+        assert not any("left as it is" in w for w in warned)
+
+    def test_commas_still_reach_vmix_as_2c_on_the_new_port(self):
+        url = "http://127.0.0.1:8765/?overlay=1&area=0,800,1920,280&lines=2"
+        s = overlay_gate.apply_captions_port(
+            dataclasses.replace(overlay_gate.DEFAULTS, overlay_url=url),
+            8766, lambda _: None, lambda _: None)
+        rig = Rig(s)
+        rig.vmix.xml = ON
+        for _ in range(16):
+            rig.step()
+        [value] = [n["Value"] for n in rig.vmix.navigates]
+        assert value == "http://127.0.0.1:8766/?overlay=1&area=0%2C800%2C1920%2C280&lines=2"
+
+    def test_a_restart_back_on_8765_navigates_vmix_back(self):
+        """BrowserNavigate changes the live page only. While the server was on
+        8766 the gate pointed vMix there; when the server is back on 8765 the
+        restarted gate sees no overlay surface report to it and navigates back."""
+        moved = overlay_gate.apply_captions_port(overlay_gate.DEFAULTS, 8766,
+                                                 lambda _: None, lambda _: None)
+        first = Rig(moved)
+        first.vmix.xml = ON
+        for _ in range(16):
+            first.step()
+        assert [n["Value"] for n in first.vmix.navigates] == [moved.overlay_url]
+
+        # The shell restarts the gate with --captions-port 8765 (or none).
+        back = overlay_gate.apply_captions_port(overlay_gate.DEFAULTS, 8765,
+                                                lambda _: None, lambda _: None)
+        second = Rig(back)
+        second.vmix = first.vmix
+        second.gate.vmix = first.vmix
+        for _ in range(16):
+            second.step()
+        assert [n["Value"] for n in second.vmix.navigates] == [
+            moved.overlay_url, overlay_gate.DEFAULTS.overlay_url]
+
+    def test_the_flag_reaches_the_navigate_and_the_log(self, hall):
+        vmix, _, settings, log_dir = hall
+        data = json.loads(settings.read_text())
+        port = urllib.parse.urlsplit(data["captions_server"]).port
+        data["navigate_grace_sec"] = 0
+        settings.write_text(json.dumps(data))   # no overlay_url: the default
+        vmix.script = [ON]
+
+        overlay_gate.main(["--settings", str(settings), "--log-dir", str(log_dir),
+                           "--captions-port", str(port)], steps=1)
+
+        [call] = [p for p in vmix.paths if "?" in p]
+        value = urllib.parse.parse_qs(call.split("?", 1)[1])["Value"]
+        expected = overlay_gate.DEFAULTS.overlay_url.replace(":8765/", f":{port}/")
+        assert value == [expected]
+        log = (log_dir / overlay_gate.LOG_FILENAME).read_text(encoding="utf-8")
+        assert f"WARNING: the captions server is on port {port}" in log
+        assert f"is navigated to {expected}" in log
+        assert "not the saved vMix preset" in log
+        # captions_server was already on that port: not warned about.
+        assert "left as it is" not in log
+
+    @pytest.mark.parametrize("bad", ["0", "65536", "auto", "x"])
+    def test_a_bad_port_is_refused(self, bad, capsys):
+        with pytest.raises(SystemExit) as e:
+            overlay_gate.main(["--captions-port", bad], steps=0)
+        assert e.value.code == 2
