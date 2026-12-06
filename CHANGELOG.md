@@ -49,12 +49,17 @@ for a machine with no screen. The design and every interface between the parts a
   nothing was reading. On Python 3.10/3.11 the stop itself could be lost, and with a live mic the
   session would then never finish. The lag-watchdog test that had failed since it was added now
   passes.
+- **Fixed: a long computer name crashed the engine at start.** The mDNS advert used the
+  hostname in a name that zeroconf caps at 63 bytes, and its refusal escaped the server. The
+  name is now shortened (with a hash, so it stays unique), and any failure of the advert is a
+  warning: captions carry on, and sidecars fall back to `CAPTIONS_WS_URL`.
 
 ### Still not proven
 
-- **Windows has not been built or run.** That covers the installer, the tray, starting at login,
-  the engine surviving the window, and the title bar. The hall OS is the one surface nobody
-  has seen. The same goes for every x64 build and for the release workflow on GitHub.
+- **The Windows app has not been run.** The engine builds and passes its smoke test on a
+  Windows x64 CI runner, as it does on Linux x64. The installer, the tray, starting at login,
+  the engine surviving the window and the title bar have never run: the hall OS is the one
+  surface nobody has seen. Neither has the release workflow on GitHub, or an x64 desktop build.
 - **Nothing is code-signed.** Windows shows SmartScreen; a Mac needs right-click → Open. Some
   bundled scipy libraries may block Apple notarization.
 - **Updates have never run against a published release.**

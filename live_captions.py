@@ -5186,6 +5186,30 @@ def _detect_local_ip() -> str:
         except Exception: pass
 
 
+_DNS_LABEL_MAX = 63   # bytes, RFC 1035; zeroconf refuses a longer instance name
+
+
+def _mdns_names(hostname: str) -> tuple[str, str]:
+    """(instance label, server name) for the advert, both within DNS limits.
+
+    The instance is unique on the LAN by carrying the hostname, so two
+    captions tools coming up at once (rare) don't collide. A long hostname
+    (cloud VMs, some domain-joined PCs) is shortened and given a hash of the
+    full name, so it stays unique. Sidecars browse by service type; nothing
+    reads the instance name back.
+    """
+    import hashlib
+    short = (hostname or "").split(".")[0] or "live-captions"
+    instance = f"captions-{short}"
+    if len(instance.encode("utf-8")) > _DNS_LABEL_MAX:
+        digest = hashlib.sha1(short.encode("utf-8")).hexdigest()[:8]
+        head = instance.encode("utf-8")[:_DNS_LABEL_MAX - len(digest) - 1]
+        instance = head.decode("utf-8", "ignore").rstrip("-") + "-" + digest
+    # The server name is a host name: letters, digits and hyphens only.
+    host = re.sub(r"[^A-Za-z0-9-]+", "-", short).strip("-")[:_DNS_LABEL_MAX].strip("-")
+    return instance, f"{host or 'live-captions'}.local."
+
+
 async def register_mdns_service(port: int) -> tuple[object, object] | None:
     """Register the captions tool as `_captions._tcp.local.` on mDNS.
     Returns (zc, info) so main() can unregister on shutdown. Returns None
@@ -5199,30 +5223,34 @@ async def register_mdns_service(port: int) -> tuple[object, object] | None:
                     f"CAPTIONS_WS_URL set explicitly")
         return None
     import socket as _sock
-    ip = _detect_local_ip()
-    hostname = _sock.gethostname().split(".")[0]
-    # Service instance name must be unique on the LAN. Use the hostname so
-    # if two captions tools come up at once (rare — usually only one) they
-    # don't collide.
-    instance = f"captions-{hostname}"
-    info = ServiceInfo(
-        type_=CAPTIONS_SERVICE_TYPE,
-        name=f"{instance}.{CAPTIONS_SERVICE_TYPE}",
-        addresses=[_sock.inet_aton(ip)],
-        port=port,
-        properties={
-            b"path":    b"/ws",
-            b"version": b"1",
-        },
-        server=f"{hostname}.local.",
-    )
-    zc = AsyncZeroconf()
+    # The advert is a convenience for sidecars. Nothing about it may stop the
+    # server: a name zeroconf refuses, no usable interface, a busy 5353 all
+    # end here as a warning, with captions carrying on.
+    zc = None
     try:
+        ip = _detect_local_ip()
+        instance, server = _mdns_names(_sock.gethostname())
+        info = ServiceInfo(
+            type_=CAPTIONS_SERVICE_TYPE,
+            name=f"{instance}.{CAPTIONS_SERVICE_TYPE}",
+            addresses=[_sock.inet_aton(ip)],
+            port=port,
+            properties={
+                b"path":    b"/ws",
+                b"version": b"1",
+            },
+            server=server,
+        )
+        zc = AsyncZeroconf()
         await zc.async_register_service(info)
     except Exception as e:
         log.warning(f"mDNS: registration failed ({e}); Pi sidecars will need "
                     f"CAPTIONS_WS_URL set explicitly")
-        await zc.async_close()
+        if zc is not None:
+            try:
+                await zc.async_close()
+            except Exception:
+                pass
         return None
     log.info(f"mDNS: advertising as '{instance}' at {ip}:{port} "
              f"(type {CAPTIONS_SERVICE_TYPE})")
