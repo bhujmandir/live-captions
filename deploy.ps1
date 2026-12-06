@@ -9,7 +9,7 @@
 
     WRITTEN AND REASONED ON macOS, NOT EXECUTED ON WINDOWS. Every command
     below is believed correct from documented tool behaviour, not proven by
-    running it. See WINDOWS.md, section "What is unverified", for the exact
+    running it. See docs/windows.md, section "What is unverified", for the exact
     list of claims that still need confirming on the real mandir PC. Treat
     any failure here as a normal bug report, not a surprise.
 
@@ -313,14 +313,14 @@ if (-not $StartOnly) {
         Pop-Location
     }
 
-    Hdr "8. Microphone permission (manual - see WINDOWS.md diagnostic checklist)"
+    Hdr "8. Microphone permission (manual - see docs/windows.md diagnostic checklist)"
     Write-Host "    Windows normally prompts for microphone access the first time the"
     Write-Host "    server tries to read from the mic (Settings -> Privacy & security ->"
     Write-Host "    Microphone -> 'Let desktop apps access your microphone'). [UNVERIFIED:"
     Write-Host "    exact prompt wording/behaviour not confirmed on the mandir PC's"
     Write-Host "    Windows build - if no prompt appears, check that setting by hand.]"
 
-    Hdr "9. Windows Firewall (manual, one-time - see WINDOWS.md diagnostic checklist)"
+    Hdr "9. Windows Firewall (manual, one-time - see docs/windows.md diagnostic checklist)"
     Write-Host "    The first time the server starts, Windows Firewall will likely prompt"
     Write-Host "    to allow python.exe network access (needed for: other devices on the"
     Write-Host "    LAN reaching http://<this-pc>:$Port/, and for the mDNS LAN-discovery"

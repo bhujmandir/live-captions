@@ -6,7 +6,7 @@
 > runs today until it moves over; its logon task points at these scripts. **The installer has not
 > yet been run on Windows**, so keep this path working until it has been, on the hall PC itself.
 
-This is the Windows counterpart to the Quick start in [README.md](README.md#quick-start),
+This is the Windows counterpart to the Quick start in [README.md](../README.md#quick-start),
 which uses `deploy.sh` for macOS. **`deploy.sh` and the macOS path are unchanged** — this is a
 parallel path, not a replacement. Nothing in `live_captions.py` is platform-specific: every
 dependency in `pyproject.toml` is cross-platform, and the Windows build of the `sounddevice`
@@ -18,7 +18,7 @@ portaudio` — there's nothing to install.
 > installs, captures from the mixer's `Line In` while vMix holds the same input, and returns
 > English captions from spoken Gujarati about 2 seconds later. In katha week (5–11 Oct 2026) it
 > captioned the mornings and evenings, with someone at the PC starting and mending it by hand (the
-> October section of [CHANGELOG.md](CHANGELOG.md) lists what that took). The first run on real Windows found seven defects (an
+> October section of [CHANGELOG.md](../CHANGELOG.md) lists what that took). The first run on real Windows found seven defects (an
 > empty API key reported as present, a build failure reported as success, PATH not visible to the
 > installer's own session, a missing directory that stopped the server booting, a
 > scheduled-task registration that needed elevation, a browser opened before the server
@@ -47,7 +47,7 @@ For a volunteer setting up a PC for the first time. Each step is explained furth
 3. **Set up vMix once** ("Setting up vMix", below): a browser input titled `Captions Overlay`,
    on overlay 2, and **save the preset**.
 4. **Check it** with the dry run (below) before the first katha, and put
-   [`DESK-CHECKLIST.md`](DESK-CHECKLIST.md) next to the vMix PC.
+   [`desk-checklist.md`](desk-checklist.md) next to the vMix PC.
 
 After that a katha needs nobody at the PC: the desk presses overlay 2 and the subtitles run.
 
@@ -331,7 +331,7 @@ replaces a task *of the same name*, so sort the rest out before the next katha:
    with the same command line; two *separate* gates or servers are a fault.
 
 The same PC also carries a local edit to `rules.json`; see "Updating a PC that already has a
-modified `rules.json`" in [CHANGELOG.md](CHANGELOG.md).
+modified `rules.json`" in [CHANGELOG.md](../CHANGELOG.md).
 
 [UNVERIFIED on a real PC: `register-startup-task.ps1` and the autostart check were written and
 checked as text on macOS and have never run on Windows. They stay unverified until the dry run
@@ -823,7 +823,7 @@ speaker), and a second person to move audio and the vMix buttons. Write down the
       `git status` does not show `rules.json`.
 - [ ] **F2. A PC with a local edit keeps it.** On a PC whose `rules.json` is a modified
       tracked file (the Bolton PC), follow "Updating a PC that already has a modified
-      `rules.json`" in [CHANGELOG.md](CHANGELOG.md). The update runs without `git pull`
+      `rules.json`" in [CHANGELOG.md](../CHANGELOG.md). The update runs without `git pull`
       refusing, and the Rules tab shows the hall's own rule afterwards.
 
 ### Part G: finish
@@ -833,7 +833,7 @@ speaker), and a second person to move audio and the vMix buttons. Write down the
 - [ ] **G2. Write down the result.** For each item: passed, failed (what happened), or not
       done (why). Keep the record with the commit you wrote down, and change this
       file: delete the `[UNVERIFIED]` marks the dry run proved, and fix any step it disproved.
-      An item that failed stays in "Still not fixed" in [CHANGELOG.md](CHANGELOG.md) until it
+      An item that failed stays in "Still not fixed" in [CHANGELOG.md](../CHANGELOG.md) until it
       is fixed.
 
 ## What has been verified, and what has not

@@ -23,7 +23,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 REGISTER = (ROOT / "register-startup-task.ps1").read_text(encoding="utf-8")
 DEPLOY = (ROOT / "deploy.ps1").read_text(encoding="utf-8")
-WINDOWS_DOC = (ROOT / "WINDOWS.md").read_text(encoding="utf-8")
+WINDOWS_DOC = (ROOT / "docs" / "windows.md").read_text(encoding="utf-8")
 
 SERVER_TASK = "LiveCaptions"
 GATE_TASK = "LiveCaptionsOverlayGate"
@@ -239,7 +239,7 @@ def test_published_files_name_no_coding_assistant():
     # The repo is public. AGENTS.md (a file name) is the one allowed mention.
     # The words are assembled so this file does not itself contain them.
     banned = re.compile("(?i)" + "|".join(["cl" + "aude", "anti" + "gravity", r"\b" + "ag" + "ents?" + r"\b"]))
-    files = [ROOT / n for n in ("WINDOWS.md", "CHANGELOG.md", "README.md", "DESK-CHECKLIST.md", "SETUP.md",
+    files = [ROOT / n for n in ("CHANGELOG.md", "README.md",
                                 "deploy.ps1", "register-startup-task.ps1", "start-captions.bat")]
     files += sorted((ROOT / "docs").rglob("*.md"))
     for f in files:

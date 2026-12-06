@@ -3,16 +3,16 @@
 
 Usage:
     # from a wav file (real-time paced):
-    uv run python sarvam_stream.py samples/sample1.wav
+    uv run python tools/sarvam_stream.py samples/sample1.wav
 
     # live from QU-SB USB:
-    uv run python sarvam_stream.py --live
+    uv run python tools/sarvam_stream.py --live
 
     # with seconds cap for quick testing:
-    uv run python sarvam_stream.py samples/sample1.wav --seconds 30
+    uv run python tools/sarvam_stream.py samples/sample1.wav --seconds 30
 
     # save JSONL for viewer:
-    uv run python sarvam_stream.py samples/sample1.wav --out results/sarvam.jsonl
+    uv run python tools/sarvam_stream.py samples/sample1.wav --out results/sarvam.jsonl
 
 Protocol: WebSocket, mode="translate" → Sarvam returns English directly.
 high_vad_sensitivity=True → speech_end triggers after 0.5 s silence.
@@ -27,6 +27,9 @@ import sys
 import time
 
 from dotenv import load_dotenv
+
+# Run from the repo root as tools/sarvam_stream.py: the engine's modules live one up.
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 # How long to keep listening after the last audio frame, so trailing finals
 # still arrive before the tool exits rather than being cut off.

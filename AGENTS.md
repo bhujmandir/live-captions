@@ -68,7 +68,7 @@ not yours to close by writing more code.
 | You want to | Read |
 |---|---|
 | Run it, or find out what it needs | [`README.md`](README.md) |
-| Set up a new hall PC | [`SETUP.md`](SETUP.md) |
+| Set up a new hall PC | [`docs/setup.md`](docs/setup.md) |
 | Change the server or the overlay | [`docs/how-it-works.md`](docs/how-it-works.md) |
 | Use the right word for something | [`CONTEXT.md`](CONTEXT.md) |
 | Know what is deliberately frozen | [`docs/adr/`](docs/adr/) |

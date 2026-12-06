@@ -8,7 +8,7 @@
 
 This takes a clean Windows PC to working captions, and checks every step before the next. You
 need a PowerShell on the hall PC. You do not need anyone at the keyboard except where a step
-says **needs a person**. Read [`WINDOWS.md`](WINDOWS.md) for *why* anything is the way it is;
+says **needs a person**. Read [`windows.md`](windows.md) for *why* anything is the way it is;
 this file only says what to do and what you must see before going on.
 
 **How to use it.** Do the steps in order. Each ends with a **Done when:** line: the exact log
@@ -76,7 +76,7 @@ git rev-parse --short HEAD
 ```
 
 Write the short commit down: it goes in your report. If the PC has no git, copy the folder over
-instead (see [`WINDOWS.md`](WINDOWS.md), "One-time setup").
+instead (see [`windows.md`](windows.md), "One-time setup").
 
 Then define the helper that files a problem. It saves the text under `logs\` first, so if `gh`
 is missing or fails the text is still there to file by hand:
@@ -193,11 +193,11 @@ $LASTEXITCODE
 
 This registers the server job (`LiveCaptions`) and the gate job (`LiveCaptionsOverlayGate`) to run
 at logon with no window. What each does, how they restart, and how to remove them (`-Remove`) is
-in [`WINDOWS.md`](WINDOWS.md), "Boot behaviour".
+in [`windows.md`](windows.md), "Boot behaviour".
 
 If this PC was set up by hand before (a task named otherwise that runs an old copy of the gate,
 or `LiveCaptionsAdhoc`), follow "A PC that already has hand-made tasks" in
-[`WINDOWS.md`](WINDOWS.md) now, or two gates will both start captures.
+[`windows.md`](windows.md) now, or two gates will both start captures.
 
 **Done when:** the script printed two green lines `OK Task ... registered and read back` and
 `$LASTEXITCODE` is `0`, and
@@ -211,7 +211,7 @@ Get-ScheduledTask -TaskName LiveCaptionsAdhoc -ErrorAction SilentlyContinue
 shows both tasks (state `Running`, `restarts=999` for each) and `200`, and the last command
 prints nothing. If
 the script said *Access is denied*, re-run it from an elevated PowerShell and put that in your
-report: [`WINDOWS.md`](WINDOWS.md) says an ordinary PowerShell is enough, and that is then wrong.
+report: [`windows.md`](windows.md) says an ordinary PowerShell is enough, and that is then wrong.
 
 ## Step 6: Find the hall's audio input by name
 
@@ -280,7 +280,7 @@ Start-ScheduledTask -TaskName LiveCaptionsOverlayGate
 
 (`'Line In (Realtek(R) Audio)'` is the Bolton hall's. Use your own.) `overlay-gate.json` is not
 tracked, so an update never overwrites it. The other keys and what they do are in
-[`WINDOWS.md`](WINDOWS.md), "The overlay gate and its settings".
+[`windows.md`](windows.md), "The overlay gate and its settings".
 
 **Done when:** after a few seconds,
 
@@ -344,7 +344,7 @@ $new | Format-List key, number, type, title
 `AddInput` with `Browser|<url>` is not in vMix's published function table (see the note below).
 It has worked on the Bolton vMix 26 with a `file:///` page, and is shown on vMix's forum with an
 `https://` URL; nobody has seen it with this URL. If it fails (a 500, no new input, or an input
-of another type) use the by-hand fallback: [`WINDOWS.md`](WINDOWS.md), "Setting up vMix", steps 2
+of another type) use the by-hand fallback: [`windows.md`](windows.md), "Setting up vMix", steps 2
 and 3, then continue at 8.3.
 
 **8.3 Name it `Captions Overlay`.** The gate finds the input by this title, with those capitals
@@ -369,7 +369,7 @@ Send-Vmix 'BrowserNavigate' @{ Input = $cap.key; Value = $url }
 ```
 
 `BrowserNavigate` and its `Input` and `Value` parameters are in vMix's reference, and `Input` may
-be a number, a title or the key. **[UNVERIFIED]** on vMix 26 with `Input=<key>`: [`WINDOWS.md`](WINDOWS.md),
+be a number, a title or the key. **[UNVERIFIED]** on vMix 26 with `Input=<key>`: [`windows.md`](windows.md),
 dry run C2, is the test.
 
 **Done when:** within about 20 seconds,
@@ -428,7 +428,7 @@ minute, and both checks print `True` (the file contains `Captions Overlay` and `
 lists `OpenPreset` and `LastPreset` but no setting for a start-up preset): **[UNVERIFIED]**, and
 proved only by the dry run, Part E1, which **needs a person** to close and reopen vMix. If vMix does
 not reopen it by itself, say so: the desk has to open this preset after starting vMix. By hand:
-[`WINDOWS.md`](WINDOWS.md), "Setting up vMix", step 5.
+[`windows.md`](windows.md), "Setting up vMix", step 5.
 
 **Where these functions come from.** vMix's own function reference,
 <https://www.vmix.com/help26/ShortcutFunctionReference.html>, and the API page,
@@ -445,7 +445,7 @@ any start-up preset setting.
 
 ## Step 9: Prove it with the dry run
 
-Run [`WINDOWS.md`](WINDOWS.md), "Dry run", Parts A to G. Steps 1 to 8 above have already done
+Run [`windows.md`](windows.md), "Dry run", Parts A to G. Steps 1 to 8 above have already done
 the install and vMix parts of A and C; the dry run's A items re-check them. For each item write
 `passed`, `failed` (what you saw) or `not done` (why).
 

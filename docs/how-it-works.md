@@ -642,8 +642,8 @@ Mayura for `GEMINI_BACKOFF_SEC`. The timeout itself was left at 5.0s.
 someone who knows the vocabulary — and not the code — can improve the
 output, which is why it is a plain JSON file and not a constant.
 
-**`glossary.json` is TRACKED; `glossary.example.json` remains the empty
-schema for a fresh deployment.** It was gitignored for one day, on 2026-08-31,
+**`glossary.json` is TRACKED; the empty schema for a fresh deployment is in
+the README.** It was gitignored for one day, on 2026-08-31,
 because this repo was public and the file names the event. Both repos went
 private on 2026-09-01 and that removed the reason.
 
@@ -768,7 +768,7 @@ path, e.g. `Speech: Gemini Live gemini-3.5-live-translate-preview (transcribe)
 underneath (no SARVAM_API_KEY, so no Mayura)`, or for `translate` mode
 `… Translator: Gemini Live translates in one hop, glossary in its system
 instruction (…); text translator not used`. With Sarvam listening the line is
-unchanged — `SETUP.md` tells the mandir PC to look for it. The per-attempt
+unchanged — `docs/setup.md` tells the mandir PC to look for it. The per-attempt
 lines (`Connecting to …`, `… WS dropped`) and the protocol lines
 (`gemini-live: VAD start`) name the service in use. `effective_translator`
 can now answer `source text`, so the fan-out label never names Mayura when
@@ -887,7 +887,7 @@ trusted before a katha.
 
 The desk's only control is vMix's overlay 2 button, so a program has to follow it. That is
 `tools/vmix/overlay_gate.py`, and it runs next to the server as the second of two Windows logon
-tasks (`register-startup-task.ps1`; the install steps, settings and log are in `WINDOWS.md`).
+tasks (`register-startup-task.ps1`; the install steps, settings and log are in `docs/windows.md`).
 
 - **One step, no loop.** `Gate.decide()` takes what vMix's API said (is `Captions Overlay` on
   overlay 2, or unreadable) and what `/api/overlay-status` said (is a capture running, which
@@ -934,7 +934,7 @@ tasks (`register-startup-task.ps1`; the install steps, settings and log are in `
   task redirects output; each process rolls its own log at midnight.
 
 None of the Windows half of this (the tasks, the restarts, a real vMix's answers) can be
-tested from here. `WINDOWS.md` holds the dry run that does.
+tested from here. `docs/windows.md` holds the dry run that does.
 
 ### Overlay profiles
 
@@ -1053,7 +1053,7 @@ save-then-read round trip against the constants it actually reads, and greps
 live_captions.py      Main app: web server, Sarvam streaming, the ladder, assembly, fan-out, settings API, CLI
 app_config.py         Every setting (SETTINGS), the config store, keychain, data/log/resource folders, import
 version.py            VERSION (rewritten by scripts/bump-version.mjs) and the build's commit
-sarvam_stream.py      Standalone terminal test (no web UI; bypasses Mayura)
+tools/sarvam_stream.py  Standalone terminal test (no web UI; bypasses Mayura)
 tools/
   replay_audio.py     Stream a recording through the real pipeline (the instrument of record)
   benchmark_translators.py, run_benchmark.py   Terminology scoring against the published translation
@@ -1066,15 +1066,15 @@ desktop/              Electron shell (see desktop-architecture.md)
 pyproject.toml        Python deps (uv-managed)
 uv.lock               Pinned lockfile
 deploy.sh             macOS installer (Homebrew, portaudio, uv, .env)
-deploy.ps1            Windows installer + start; see WINDOWS.md
+deploy.ps1            Windows installer + start; see docs/windows.md
 start-captions.bat    Windows double-click start (no typing) - manual fallback
 register-startup-task.ps1  One-time: register the two Windows logon tasks, the server and the overlay gate (both headless, both restart on failure)
 overlay-gate.example.json   Tracked: every gate setting and its default
 profiles.builtin.json Tracked: the built-in caption profiles (hall, fullscreen)
 rules.starter.json    Starter word rules: the bad-word mask. Tracked; copied to rules.json on first run
 glossary.json         Tracked: the shipped glossary; seeded into the data folder on first run
-WINDOWS.md            Windows sequence, vMix setup, boot behaviour, the dry run, and what is still unverified
-DESK-CHECKLIST.md     One page for the desk: what to open, what healthy looks like, what to do if blank
+docs/windows.md       Windows sequence, vMix setup, boot behaviour, the dry run, and what is still unverified
+docs/desk-checklist.md  One page for the desk: what to open, what healthy looks like, what to do if blank
 CHANGELOG.md          What each update changed, and what is still not fixed
 samples/              Test audio (gitignored)
 ```
@@ -1137,7 +1137,7 @@ uv run python live_captions.py doctor                          # exit 1 on a fai
 uv run python live_captions.py serve --supervised --data-dir /tmp/lc-scratch --port 8791
 
 # Standalone Sarvam terminal test (good for sanity-checking a mic)
-uv run python sarvam_stream.py
+uv run python tools/sarvam_stream.py
 
 # Run the tests (no network, no API key, no audio device — a few seconds)
 uv run --extra dev pytest
@@ -1399,7 +1399,7 @@ connects, rather than triggering it from `on_frame`.
 | No captions appearing | Open the Debug panel from the operator UI; check Sarvam connection status |
 | Nothing at all, for a long time | `logs/live-captions.log` (installed: the per-OS log folder; `live-captions doctor` prints it, and `GET /api/app` returns `log_path`) — it outlives whatever started the server. If it is missing, check `%LOCALAPPDATA%\live-captions\logs` and `%TEMP%\live-captions-logs` before concluding anything: `configure_logging()` falls back in that order and the server prints the path it chose on its first line. Nothing in any of the three means the server never ran — check `Get-ScheduledTask -TaskName LiveCaptions` |
 | Hall screen blank, cause unknown | If the overlay shows `CAPTIONS OFFLINE` the page is up and the server is gone; if it shows nothing, the page itself never loaded |
-| Audio meter SILENT | macOS mic permission; mic device picker; `uv run python sarvam_stream.py` to bypass the web layer |
+| Audio meter SILENT | macOS mic permission; mic device picker; `uv run python tools/sarvam_stream.py` to bypass the web layer |
 | `/` shows "UI not built yet" | `web/dist/` is missing — `cd web && pnpm build` |
 | YouTube CC feed not firing | Outputs tab → feed enabled? stream key correct? advance reasonable (10–25 s)? |
 | Sidecar Pi not connecting | Check mDNS service `_captions._tcp.local.` is advertised; firewall on port 8765 + 5353/udp |

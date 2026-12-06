@@ -41,7 +41,7 @@ overlay-gate.json
 # surviving only as an untracked file on one Windows PC, and it is the artefact
 # a Gujarati reader reviews. An unbacked-up file that nobody can review is the
 # bigger risk.
-# glossary.example.json stays as the empty schema for a fresh deployment.
+# The empty schema for a fresh deployment is in README.md, "The glossary".
 #
 # Still true, and unchanged by any of this: NO KEYS IN TRACKED FILES. Private
 # is not a reason to relax .env, and a public repo is a reason to be stricter.

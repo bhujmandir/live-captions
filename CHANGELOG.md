@@ -119,6 +119,13 @@ for a machine with no screen. The design and every interface between the parts a
   17 briefed lines for 1.2 s. With the switch on, set `GEMINI_BACKOFF_AFTER` to 0 to put the
   glossary first. Turn the switch on at a hall only after replaying a recording through it.
 
+- **The repository root holds less.** The hall-PC guides moved into `docs/`
+  (`docs/setup.md`, `docs/windows.md`, `docs/desk-checklist.md`), the standalone Sarvam
+  test into `tools/sarvam_stream.py`, and the empty `glossary.example.json` is gone (its
+  schema is in the README). `deploy.ps1` and the other Windows scripts stay at the root: the
+  hall PC's logon task runs `deploy.ps1` by its full path, and a `git pull` that moved it
+  would stop the captions starting at logon.
+
 ### Still not proven
 
 - **The Windows app has not been run.** The engine builds and passes its smoke test on a
@@ -243,11 +250,11 @@ below.
 | Audio device | remembered by number; the number moved 6 → 1 | **by name** in the server, the operator page and the gate |
 | Docs for a new mandir | the install notes | **a one-page desk checklist, vMix setup step by step, the gate's settings, and a written dry run** |
 
-**Setting up a new hall PC from scratch**, keys and vMix included, is [`SETUP.md`](SETUP.md): numbered
+**Setting up a new hall PC from scratch**, keys and vMix included, is [`SETUP.md`](docs/setup.md): numbered
 steps, each with the check that says it is done. In short, installing it on a new PC is three steps: `deploy.ps1`, then `register-startup-task.ps1
--StartNow`, then the one-time vMix setup. They are in [`WINDOWS.md`](WINDOWS.md), with the
+-StartNow`, then the one-time vMix setup. They are in [`WINDOWS.md`](docs/windows.md), with the
 dry run that proves "runs with nobody there", and the desk's one page is
-[`DESK-CHECKLIST.md`](DESK-CHECKLIST.md). Bolton already runs a hand-made version of all this:
+[`DESK-CHECKLIST.md`](docs/desk-checklist.md). Bolton already runs a hand-made version of all this:
 "A PC that already has hand-made tasks" in `WINDOWS.md` replaces it step by step.
 
 **Out of the box** the overlay shows two lines, scrolling line by line, on a 25% panel, with the

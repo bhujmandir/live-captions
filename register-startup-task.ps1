@@ -47,7 +47,7 @@
     Task Scheduler relaunches it if the process itself ever ends.
 
     [UNVERIFIED on a real PC: written and parse-checked on macOS, never run
-    on Windows. The dry run in WINDOWS.md is the test. If registration says
+    on Windows. The dry run in docs/windows.md is the test. If registration says
     'Access is denied', run it from an elevated PowerShell (right-click ->
     Run as administrator).]
 
@@ -90,7 +90,7 @@ try {
 } catch [System.Management.Automation.CommandNotFoundException] {
     Write-Host "XX This Windows edition has no Get-ScheduledTask (the ScheduledTasks module)." -ForegroundColor Red
     Write-Host "   Autostart cannot be registered from here. Start the server by hand before"
-    Write-Host "   each katha with start-captions.bat, and see WINDOWS.md."
+    Write-Host "   each katha with start-captions.bat, and see docs/windows.md."
     exit 1
 }
 

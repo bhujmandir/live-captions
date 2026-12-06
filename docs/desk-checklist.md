@@ -51,4 +51,4 @@ anything on the PC. The subtitles start by themselves when the PC's user signs i
 Name and number: ______________________________________
 
 (Whoever installed the subtitles keeps the other half of this: the checks and the dry run in
-`WINDOWS.md`.)
+[`windows.md`](windows.md).)

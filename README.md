@@ -221,7 +221,7 @@ powershell -ExecutionPolicy Bypass -File register-startup-task.ps1 -StartNow
 ```
 
 Setting up a whole hall PC step by step, with a check after each step? Follow
-[`SETUP.md`](SETUP.md); what follows is the short form.
+[`docs/setup.md`](docs/setup.md); what follows is the short form.
 
 That registers two background jobs for the Windows user who runs katha: the **captions
 server** and the **overlay gate**, the small program that starts the captions when the desk
@@ -229,11 +229,11 @@ presses vMix's overlay 2 button and stops them when it is turned off. Both start
 no window, and start again if they stop.
 
 The last step is vMix: add a browser input titled `Captions Overlay`, put it on overlay 2 and
-save the preset. It is spelled out in [`WINDOWS.md`](WINDOWS.md#setting-up-vmix-once-per-vmix-preset).
+save the preset. It is spelled out in [`docs/windows.md`](docs/windows.md#setting-up-vmix-once-per-vmix-preset).
 After that a katha needs nobody at the PC: the desk presses overlay 2.
 
-- **At the desk:** print [`DESK-CHECKLIST.md`](DESK-CHECKLIST.md) and keep it next to vMix.
-- **Before the first katha:** do the dry run in `WINDOWS.md`, on a day with no katha.
+- **At the desk:** print [`docs/desk-checklist.md`](docs/desk-checklist.md) and keep it next to vMix.
+- **Before the first katha:** do the dry run in `docs/windows.md`, on a day with no katha.
 - **Without the logon tasks** you can still start the server by double-clicking
   **`start-captions.bat`**.
 
@@ -242,13 +242,13 @@ After that a katha needs nobody at the PC: the desk presses overlay 2.
 > printed `OK` while failing. They are fixed, and the fixed version has been run from a clean
 > checkout. The two logon tasks, their restart on failure and the overlay gate's recovery of a
 > blank overlay were written and tested on a Mac against fakes, and **have not yet been run on
-> Windows or against a real vMix**. The dry run in `WINDOWS.md` is how that gets proven.
+> Windows or against a real vMix**. The dry run in `docs/windows.md` is how that gets proven.
 >
 > Related: Windows Task Scheduler reports a task as **Running** even after the program inside
 > it has died. Do not use that as your check that captions are alive. Look at the captions, and
 > at the two log files in `logs\`.
 
-`WINDOWS.md` has the longer sequence and the full list of what has and has not been verified.
+`docs/windows.md` has the longer sequence and the full list of what has and has not been verified.
 
 ---
 
@@ -378,7 +378,15 @@ The model is not the margin. The briefing is the margin.
 procedure. It is a plain JSON file, it is not compiled into anything, and you do not need to
 touch the code. Restart the tool to pick up the changes.
 
-Start from `glossary.example.json` if you want an empty one.
+To start an empty one, the whole schema is:
+
+```json
+{
+  "brief": "",
+  "reference": "",
+  "terms": {}
+}
+```
 
 > ⚠️ **Please check the terms that ship with this, and change the ones that are wrong.** The
 > 24 terms in `glossary.json` were chosen by a software developer working from published
@@ -433,7 +441,7 @@ overlay is on but has not loaded (vMix was opened before the server, say). Its i
 audio device name and the rest are in `overlay-gate.json` (copy `overlay-gate.example.json`;
 any key left out keeps its default). Set `device_name` to the hall's input: left empty, the
 gate starts on the server's default input. The step-by-step vMix setup, the settings and the gate's
-log are in [`WINDOWS.md`](WINDOWS.md#setting-up-vmix-once-per-vmix-preset).
+log are in [`docs/windows.md`](docs/windows.md#setting-up-vmix-once-per-vmix-preset).
 
 **OBS** — add a **Browser Source** with that URL, 1920×1080.
 
@@ -538,7 +546,7 @@ Listed honestly. These are open at the time of writing and are **not** fixed.
   settings keep reverting after a vMix restart, this is why.
 - **The two logon tasks have never been run on a Windows PC.** `register-startup-task.ps1`, the
   restart on failure, and the overlay gate's recovery of a blank overlay are tested on a Mac
-  against fakes only. See the dry run in `WINDOWS.md`.
+  against fakes only. See the dry run in `docs/windows.md`.
 - **A saved vMix preset is the only thing that keeps the overlay look across a vMix restart.**
   The overlay gate navigates an input that has not loaded at all, but it does not rewrite a
   URL that loads: set the URL in the input and save the preset once.

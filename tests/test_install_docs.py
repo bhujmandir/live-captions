@@ -16,9 +16,9 @@ from pathlib import Path
 from tools.vmix import overlay_gate
 
 ROOT = Path(__file__).resolve().parents[1]
-WINDOWS = (ROOT / "WINDOWS.md").read_text(encoding="utf-8")
-DESK = (ROOT / "DESK-CHECKLIST.md").read_text(encoding="utf-8")
-SETUP = (ROOT / "SETUP.md").read_text(encoding="utf-8")
+WINDOWS = (ROOT / "docs" / "windows.md").read_text(encoding="utf-8")
+DESK = (ROOT / "docs" / "desk-checklist.md").read_text(encoding="utf-8")
+SETUP = (ROOT / "docs" / "setup.md").read_text(encoding="utf-8")
 README = (ROOT / "README.md").read_text(encoding="utf-8")
 CHANGELOG = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
 HOW_IT_WORKS = (ROOT / "docs" / "how-it-works.md").read_text(encoding="utf-8")
@@ -136,10 +136,10 @@ def test_the_gitignore_does_not_call_the_public_repo_private():
 
 
 def test_docs_point_at_each_other():
-    assert "DESK-CHECKLIST.md" in README
-    assert "DESK-CHECKLIST.md" in WINDOWS
-    assert "DESK-CHECKLIST.md" in CHANGELOG
-    assert "WINDOWS.md" in DESK
+    assert "docs/desk-checklist.md" in README
+    assert "desk-checklist.md" in WINDOWS
+    assert "docs/desk-checklist.md" in CHANGELOG
+    assert "windows.md" in DESK
     # The old 'never run in anger' line about the batch file is gone, not duplicated.
     assert "start-captions.bat` and `register-startup-task.ps1` have never been run" not in README
 
@@ -219,7 +219,7 @@ def test_setup_runbook_marks_what_is_unverified_and_gives_the_by_hand_fallback()
     # in the step that uses it, and give the by-hand way.
     add = SETUP[SETUP.index("**8.2 Add the browser input."):SETUP.index("**8.3")]
     assert "[UNVERIFIED]" in add
-    assert 'WINDOWS.md`](WINDOWS.md), "Setting up vMix"' in add
+    assert 'windows.md`](windows.md), "Setting up vMix"' in add
 
 
 def test_setup_runbook_never_puts_a_key_value_in_a_snippet():
@@ -231,5 +231,5 @@ def test_setup_runbook_never_puts_a_key_value_in_a_snippet():
 
 
 def test_setup_runbook_is_pointed_at_from_the_readme_and_agents():
-    assert "[`SETUP.md`](SETUP.md)" in README
-    assert "[`SETUP.md`](SETUP.md)" in (ROOT / "AGENTS.md").read_text(encoding="utf-8")
+    assert "[`docs/setup.md`](docs/setup.md)" in README
+    assert "[`docs/setup.md`](docs/setup.md)" in (ROOT / "AGENTS.md").read_text(encoding="utf-8")

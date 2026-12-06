@@ -112,7 +112,7 @@ class Settings:
     navigate_grace_sec: float = 15.0
     # Where vMix's captions input should point. Only the query vocabulary
     # frozen by docs/adr/0002 belongs in it.
-    # The agreed overlay URL of WINDOWS.md.
+    # The agreed overlay URL of docs/windows.md.
     overlay_url: str = ("http://127.0.0.1:8765/?overlay=1&lines=2&fs=64&fw=600"
                         "&tbg=25&panel=1&ailabel=1")
     vmix_api: str = "http://127.0.0.1:8088/api/"
@@ -163,7 +163,7 @@ def _overlay_url_problem(url: str) -> str | None:
     return None
 
 
-# The captions server's port that the defaults, the vMix preset and WINDOWS.md
+# The captions server's port that the defaults, the vMix preset and docs/windows.md
 # all name. The desktop app moves the server off it when something else holds
 # it, and restarts the gate with --captions-port.
 DEFAULT_CAPTIONS_PORT = 8765
@@ -693,7 +693,7 @@ def main(argv: list[str] | None = None, *, steps: int | None = None) -> None:
                             logging.getLogger(LOGGER).warning)
     if not s.device_name:
         say(f"no device_name set: using the server's default input. Set the hall's "
-            f"input in {args.settings.name} (see WINDOWS.md)")
+            f"input in {args.settings.name} (see docs/windows.md)")
     say(f"overlay gate armed: follows overlay {s.overlay} carrying '{s.input_title}', "
         f"start at once, stop after {s.stop_grace_sec:g}s off; device "
         f"{_device_for_log(s)}, speech {s.speech}")

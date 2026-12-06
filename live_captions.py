@@ -4240,7 +4240,7 @@ def describe_translation_path(pipe: dict, *, sarvam_key: str, brief: str = "",
     was set and the pipeline never called the translator at all) and the
     captions looked plausible throughout, so nothing on screen gave it away.
 
-    With Sarvam listening and a Sarvam key, the strings are the ones SETUP.md
+    With Sarvam listening and a Sarvam key, the strings are the ones docs/setup.md
     tells the mandir PC to look for ("Translator: Gemini <model>, Mayura
     underneath, N glossary terms") and must stay so. Gemini-only mode
     prefixes "Speech: Gemini Live <model> (<mode>) · ".
@@ -7793,7 +7793,7 @@ def _install_interrupt_policy(loop, shutdown_event) -> None:
     ⚠️ **A closed console window cannot be caught here.** Windows delivers
     `CTRL_CLOSE_EVENT` for that, Python does not surface it as a signal, and the
     OS kills the process a few seconds later regardless. Refusing Ctrl+C does
-    not make the window safe to close, and `WINDOWS.md` says so.
+    not make the window safe to close, and `docs/windows.md` says so.
     """
     # ⚠️ Parsed defensively on purpose. This must fail toward STAYING
     # UP, and `int()` on a blank or mistyped .env line raises inside main() —
